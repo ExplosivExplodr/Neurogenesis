@@ -1,0 +1,6 @@
+# Versions used to produce the Phase 1 reference results (Python 3.15.2, macOS arm64).
+torch==2.15.0
+numpy==2.5.4
+tokenizers==0.23.3
+safetensors==0.8.0
+pyyaml==6.0.3
