@@ -20,15 +20,21 @@ from .checkpoint import (
     state_dict_digest,
 )
 from .config import Config
+from .data.episodic import episodic_spec, episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
 from .data.synthetic import synthetic_spec, synthetic_train_batch
-from .eval import evaluate_language_model, evaluate_synthetic
-from .model import PlasticLM, TransformerLM
+from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
+from .model import HippocampalLM, PlasticLM, TransformerLM
 from .seeding import configure_determinism, resolve_device, set_seed
 
 
 def build_model(cfg: Config, device: torch.device | None = None) -> torch.nn.Module:
-    model = PlasticLM(cfg.model, cfg.memory) if cfg.memory.enabled else TransformerLM(cfg.model)
+    if cfg.hippocampus.enabled:
+        model: torch.nn.Module = HippocampalLM(cfg.model, cfg.hippocampus)
+    elif cfg.memory.enabled:
+        model = PlasticLM(cfg.model, cfg.memory)
+    else:
+        model = TransformerLM(cfg.model)
     if device is not None:
         model = model.to(device)
     return model
@@ -38,6 +44,7 @@ def parameter_report(model: torch.nn.Module) -> dict:
     total = 0
     trainable = 0
     memory = 0
+    hippocampus = 0
     for name, p in model.named_parameters():
         n = p.numel()
         total += n
@@ -45,7 +52,15 @@ def parameter_report(model: torch.nn.Module) -> dict:
             trainable += n
         if name.startswith("memory."):
             memory += n
-    return {"total": total, "trainable": trainable, "cortex": total - memory, "memory": memory}
+        if name.startswith("hippocampus."):
+            hippocampus += n
+    return {
+        "total": total,
+        "trainable": trainable,
+        "cortex": total - memory - hippocampus,
+        "memory": memory,
+        "hippocampus": hippocampus,
+    }
 
 
 def lr_lambda(step: int, warmup: int, total: int, min_ratio: float) -> float:
@@ -66,12 +81,53 @@ def step_loss(model: torch.nn.Module, source: str, x: torch.Tensor, y: torch.Ten
     return F.cross_entropy(logits[:, -1, :].float(), y)
 
 
+def episodic_step_loss(
+    model: torch.nn.Module,
+    data_cfg,
+    batch: dict[str, torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    """Training loss for the episodic paired-associate task.
+
+    HippocampalLM reads the experience sequences into its episodic store, then
+    answers the queries with hippocampal feedback. A plain cortex baseline sees
+    only the queries (it has no way to know the stream's associations).
+    """
+    exp_x = batch["experiences"].to(device)
+    query_x = batch["queries"].to(device)
+    answers = batch["answers"].to(device)
+    n_streams = int(batch["n_streams"].item())
+    n_pairs = int(batch["n_pairs"].item())
+    if isinstance(model, HippocampalLM):
+        model.reset_episodic(n_streams, device=device)
+        if model.hippocampus.use_episodic:
+            keys, values = model.encode_experiences(exp_x)
+            model.write_experiences(
+                keys.reshape(n_streams, n_pairs, -1), values.reshape(n_streams, n_pairs, -1)
+            )
+        _, loss = model.query_with_feedback(query_x, answers)
+        return loss
+    logits = model(query_x)
+    if isinstance(logits, tuple):
+        logits = logits[0]
+    return F.cross_entropy(logits[:, -1, :].float(), answers)
+
+
 def data_fingerprint_for(cfg: Config, data=None) -> str:
     if cfg.data.source == "tinystories":
         if data is None:
             raise ValueError("prepared data required for tinystories fingerprint")
         return data.fingerprint
-    spec = synthetic_spec(cfg.data)
+    if cfg.data.source == "episodic":
+        spec = episodic_spec(cfg.data)
+        spec.update(
+            {
+                "episodic_pairs": int(cfg.data.episodic_pairs),
+                "episodic_eval_streams": int(cfg.data.episodic_eval_streams),
+            }
+        )
+    else:
+        spec = synthetic_spec(cfg.data)
     blob = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
@@ -112,9 +168,11 @@ def train(
     """
     cfg = cfg.validate()
     if init_from is not None and resume is not None:
-        raise ValueError("pass either init_from (fresh memory run) or resume, not both")
-    if cfg.train.mode == "memory" and init_from is None and resume is None:
-        raise ValueError("train.mode='memory' requires --init-from <baseline checkpoint>")
+        raise ValueError("pass either init_from (fresh run from an anchor) or resume, not both")
+    if cfg.train.mode in ("memory", "hippocampus") and init_from is None and resume is None:
+        raise ValueError(
+            f"train.mode={cfg.train.mode!r} requires --init-from <baseline checkpoint>"
+        )
     if stop_at is not None and not (0 < stop_at <= cfg.train.steps):
         raise ValueError(f"stop_at must be in (0, steps], got {stop_at}")
 
@@ -141,8 +199,17 @@ def train(
     # -- model / optimizer ---------------------------------------------------
     set_seed(train_cfg.seed)
     model = build_model(cfg, device)
-    kind = "baseline" if not cfg.memory.enabled else "plastic"
-    trainable_scope = "memory" if train_cfg.mode == "memory" else "all"
+    if cfg.hippocampus.enabled:
+        kind = "hippocampal"
+    elif cfg.memory.enabled:
+        kind = "plastic"
+    else:
+        kind = "baseline"
+    trainable_scope = "all"
+    if train_cfg.mode == "memory":
+        trainable_scope = "memory"
+    elif train_cfg.mode == "hippocampus":
+        trainable_scope = "hippocampus"
 
     start_step = 0
     tokens_seen = 0
@@ -155,7 +222,7 @@ def train(
         anchor_fp = anchor["meta"].get("data_fingerprint")
         if anchor_fp is not None and anchor_fp != data_fingerprint:
             log(f"[train] warning: anchor data fingerprint {anchor_fp[:12]} differs from current {data_fingerprint[:12]}")
-        if cfg.memory.enabled:
+        if hasattr(model, "load_cortex_state_dict"):
             model.load_cortex_state_dict(anchor["state_dict"])
         else:
             missing = set(model.state_dict()) ^ set(anchor["state_dict"])
@@ -164,7 +231,7 @@ def train(
             model.load_state_dict(anchor["state_dict"], strict=True)
         log(f"[train] initialised from anchor {init_from} (step {anchor['meta']['step']})")
 
-    if train_cfg.mode == "memory":
+    if train_cfg.mode in ("memory", "hippocampus"):
         model.freeze_cortex()
         cortex_digest_before = state_dict_digest(model.cortex)
 
@@ -179,8 +246,9 @@ def train(
         lr_lambda=lambda s: lr_lambda(s, train_cfg.warmup_steps, train_cfg.steps, train_cfg.min_lr_ratio),
     )
 
+    resume_extra: dict = {}
     if resume is not None:
-        meta, _ = load_into_model(
+        meta, train_state = load_into_model(
             resume,
             model,
             optimizer=optimizer,
@@ -188,13 +256,14 @@ def train(
             restore_rng=True,
             expected_kind=kind,
         )
+        resume_extra = (train_state or {}).get("extra") or {}
         check_resume_compatibility(meta, cfg)
         if meta.get("data_fingerprint") != data_fingerprint:
             raise ValueError(
                 f"resume data fingerprint {str(meta.get('data_fingerprint'))[:12]} does not match "
                 f"current prepared data {data_fingerprint[:12]}"
             )
-        if train_cfg.mode == "memory":
+        if train_cfg.mode in ("memory", "hippocampus"):
             model.freeze_cortex()
         start_step = int(meta["step"])
         tokens_seen = int(meta["tokens_seen"])
@@ -229,6 +298,15 @@ def train(
     last_eval: dict | None = None
     running_loss = 0.0
     running_count = 0
+    if resumed_from is not None and train_cfg.mode in ("memory", "hippocampus"):
+        if resume_extra.get("cortex_digest_before") and cortex_digest_before is None:
+            cortex_digest_before = str(resume_extra["cortex_digest_before"])
+    if resumed_from is not None:
+        # Continue the logging-window loss average so resumed runs report the same train_loss.
+        running_loss = float(resume_extra.get("running_loss", 0.0) or 0.0)
+        running_count = int(resume_extra.get("running_count", 0) or 0)
+        if last_eval is None:
+            last_eval = meta.get("metrics")
     window_start = time.perf_counter()
     train_start = window_start
     tokens_at_window = tokens_seen
@@ -241,17 +319,23 @@ def train(
     end_step = train_cfg.steps if stop_at is None else stop_at
     for step in range(start_step, end_step):
         lr = float(optimizer.param_groups[0]["lr"])
-        if cfg.data.source == "tinystories":
-            x, y = sample_lm_batch(data.train_tokens, train_cfg.batch_size, train_cfg.seq_len, train_cfg.seed, step)
-            x, y = x.to(device), y.to(device)
-            batch_tokens = int(y.numel())
-        else:
-            x, y = synthetic_train_batch(cfg.data, train_cfg.batch_size, train_cfg.seed, step)
-            x, y = x.to(device), y.to(device)
-            batch_tokens = int(x.numel())
-
         optimizer.zero_grad(set_to_none=True)
-        loss = step_loss(model, cfg.data.source, x, y)
+        if cfg.data.source == "episodic":
+            batch = episodic_train_batch(cfg.data, train_cfg.batch_size, train_cfg.seed, step)
+            batch_tokens = int(batch["experiences"].numel() + batch["queries"].numel())
+            loss = episodic_step_loss(model, cfg.data, batch, device)
+        else:
+            if cfg.data.source == "tinystories":
+                x, y = sample_lm_batch(
+                    data.train_tokens, train_cfg.batch_size, train_cfg.seq_len, train_cfg.seed, step
+                )
+                x, y = x.to(device), y.to(device)
+                batch_tokens = int(y.numel())
+            else:
+                x, y = synthetic_train_batch(cfg.data, train_cfg.batch_size, train_cfg.seed, step)
+                x, y = x.to(device), y.to(device)
+                batch_tokens = int(x.numel())
+            loss = step_loss(model, cfg.data.source, x, y)
         loss.backward()
         grad_norm = 0.0
         if train_cfg.grad_clip > 0:
@@ -300,7 +384,7 @@ def train(
                 if "best_bpb" not in best or val["bpb"] < best["best_bpb"]:
                     best["best_bpb"] = val["bpb"]
                     best["best_step"] = completed
-            else:
+            elif cfg.data.source == "synthetic":
                 val = evaluate_synthetic(
                     model,
                     cfg.data,
@@ -312,15 +396,27 @@ def train(
                 if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
                     best["best_accuracy"] = val["accuracy"]
                     best["best_step"] = completed
+            else:
+                val = evaluate_episodic(
+                    model,
+                    cfg.data,
+                    n_streams=cfg.data.episodic_eval_streams,
+                    n_pairs=int(cfg.data.episodic_pairs),
+                    batch_size=min(128, max(1, train_cfg.batch_size)),
+                    device=device,
+                )
+                record["episodic_eval"] = val
+                if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
+                    best["best_accuracy"] = val["accuracy"]
+                    best["best_step"] = completed
             if isinstance(model, PlasticLM):
                 record["gates"] = model.gate_values()
+            elif isinstance(model, HippocampalLM):
+                record["hippocampus"] = model.hippocampus_stats()
             last_eval = {"step": completed, "train_loss": record["train_loss"]}
-            if "val" in record:
-                last_eval["val"] = record["val"]
-            if "synthetic_eval" in record:
-                last_eval["synthetic_eval"] = record["synthetic_eval"]
-            if "gates" in record:
-                last_eval["gates"] = record["gates"]
+            for key in ("val", "synthetic_eval", "episodic_eval", "gates", "hippocampus"):
+                if key in record:
+                    last_eval[key] = record[key]
             model.train()
             if "val" in record:
                 log(
@@ -328,11 +424,17 @@ def train(
                     f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
                     f"({record['tokens_per_s']:.0f} tok/s)"
                 )
-            else:
+            elif "synthetic_eval" in record:
                 log(
                     f"[eval] step {completed}: synth_acc={val['accuracy']:.4f} synth_loss={val['loss']:.4f} "
                     f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
                     f"({record['tokens_per_s']:.0f} tok/s)"
+                )
+            else:
+                log(
+                    f"[eval] step {completed}: episodic_acc={val['accuracy']:.4f} "
+                    f"episodic_loss={val['loss']:.4f} train_loss={record['train_loss']:.4f} "
+                    f"lr={lr:.2e} ({record['tokens_per_s']:.0f} tok/s)"
                 )
 
         logger.write(record)
@@ -342,7 +444,17 @@ def train(
                 f"lr={lr:.2e} grad_norm={grad_norm:.2f} tokens={tokens_seen} elapsed={elapsed:.1f}s"
             )
         if is_save:
-            extra = {"elapsed_s": elapsed}
+            # Accumulator to carry into the next step after a resume. At a regular
+            # eval/log boundary the uninterrupted run starts a fresh window, so the
+            # carried value is zero; at a pure interruption (`--stop-at`) the window
+            # continues and the partial accumulator is carried forward.
+            carry_loss = 0.0 if (is_eval or is_log) else running_loss
+            carry_count = 0 if (is_eval or is_log) else running_count
+            extra = {
+                "elapsed_s": elapsed,
+                "running_loss": carry_loss,
+                "running_count": carry_count,
+            }
             if cortex_digest_before is not None:
                 extra["cortex_digest_before"] = cortex_digest_before
             save_checkpoint(
@@ -371,7 +483,7 @@ def train(
     if cortex_digest_before is not None:
         cortex_intact = state_dict_digest(model.cortex) == cortex_digest_before
         if not cortex_intact:
-            raise RuntimeError("cortex weights changed during memory-only training")
+            raise RuntimeError("cortex weights changed during cortex-frozen training")
 
     summary = {
         "run_dir": str(run_dir),
@@ -390,6 +502,7 @@ def train(
         "resumed_from": resumed_from,
         "init_from": str(init_from) if init_from is not None else None,
         "final_gates": model.gate_values() if isinstance(model, PlasticLM) else None,
+        "hippocampus_stats": model.hippocampus_stats() if isinstance(model, HippocampalLM) else None,
     }
     with open(run_dir / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)

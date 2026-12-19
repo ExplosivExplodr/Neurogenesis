@@ -281,6 +281,9 @@ def check_resume_compatibility(meta: dict, cfg: Config) -> None:
         problems.append("model config differs")
     if saved.get("memory") != cfg.to_dict().get("memory"):
         problems.append("memory config differs")
+    saved_hippocampus = saved.get("hippocampus")
+    if saved_hippocampus is not None and saved_hippocampus != cfg.to_dict().get("hippocampus"):
+        problems.append("hippocampus config differs")
     saved_train = saved.get("train", {})
     for key in ("mode", "seed", "batch_size", "seq_len"):
         if saved_train.get(key) != cfg.to_dict()["train"].get(key):

@@ -14,6 +14,9 @@ class TestConfig(unittest.TestCase):
             "synthetic_baseline.yaml",
             "synthetic_memory.yaml",
             "small.yaml",
+            "episodic_baseline.yaml",
+            "episodic_hippocampus.yaml",
+            "tiny_hippocampus.yaml",
         ):
             cfg = load_config(ROOT / "configs" / name)
             self.assertIsInstance(cfg, Config)
@@ -45,6 +48,32 @@ class TestConfig(unittest.TestCase):
             apply_overrides(base, ["train.device=tpu"])
         with self.assertRaises(ValueError):
             apply_overrides(base, ["nonsense.key=1"])
+
+    def test_hippocampus_and_episodic_validation(self):
+        base = load_config(ROOT / "configs" / "episodic_hippocampus.yaml")
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["memory.enabled=true"])  # combined with hippocampus
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["hippocampus.tap_depths=[5]"])  # out of range
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["hippocampus.tap_depths=[0, 0]"])  # duplicates
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["hippocampus.use_associative=true", "hippocampus.n_assoc=0"])
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["model.vocab_size=34"])  # episodic vocab mismatch
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["data.episodic_pairs=20"])  # exceeds n_slots
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["train.seq_len=4"])  # episodic seq_len must be 2
+        with self.assertRaises(ValueError):
+            apply_overrides(load_config(ROOT / "configs" / "episodic_baseline.yaml"),
+                            ["train.mode=hippocampus"])  # hippocampus not enabled
+        # disabling episodic memory while keeping associative memory is valid
+        ab = apply_overrides(base, ["hippocampus.use_episodic=false"])
+        self.assertFalse(ab.hippocampus.use_episodic)
+        # disabling both is rejected
+        with self.assertRaises(ValueError):
+            apply_overrides(base, ["hippocampus.use_episodic=false", "hippocampus.use_associative=false"])
 
     def test_round_trip(self):
         cfg = load_config(ROOT / "configs" / "synthetic_memory.yaml")

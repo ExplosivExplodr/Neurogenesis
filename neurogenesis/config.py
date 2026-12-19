@@ -1,4 +1,4 @@
-"""Typed, validated configuration for Neurogenesis Phase 1."""
+"""Typed, validated configuration for Neurogenesis (Phases 1-2)."""
 
 from __future__ import annotations
 
@@ -66,8 +66,48 @@ class MemoryConfig:
 
 
 @dataclass
+class HippocampusConfig:
+    """Configuration for the separate hippocampal network (Phase 2).
+
+    The hippocampus reads cortex hidden states at `tap_depths` (block indices),
+    fuses them with a learned layer-relationship weighting, and:
+      - holds learned associative slots (semantic associations, `n_assoc`),
+      - acts as an experience-retrieval store (`n_slots` episodic entries, written
+        at runtime via `write_experiences`),
+      - feeds a readout back into the cortex through a zero-initialised gate.
+    """
+
+    enabled: bool = False
+    tap_depths: list[int] = field(default_factory=lambda: [1, 3])
+    d_h: int = 64
+    n_slots: int = 16
+    n_assoc: int = 32
+    use_episodic: bool = True
+    use_associative: bool = True
+    gate_init: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.tap_depths = [int(d) for d in self.tap_depths]
+        if self.enabled:
+            if not self.tap_depths:
+                raise ValueError("hippocampus.tap_depths must be non-empty when hippocampus is enabled")
+            if len(set(self.tap_depths)) != len(self.tap_depths):
+                raise ValueError("hippocampus.tap_depths must not contain duplicates")
+            if self.d_h <= 0 or self.n_slots <= 0:
+                raise ValueError("hippocampus.d_h and hippocampus.n_slots must be positive")
+            if self.n_assoc < 0:
+                raise ValueError("hippocampus.n_assoc must be >= 0")
+            if self.use_associative and self.n_assoc == 0:
+                raise ValueError("hippocampus.use_associative requires hippocampus.n_assoc > 0")
+            if not (self.use_episodic or self.use_associative):
+                raise ValueError(
+                    "hippocampus needs use_episodic or use_associative (or both)"
+                )
+
+
+@dataclass
 class DataConfig:
-    source: str = "tinystories"  # "tinystories" | "synthetic"
+    source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic"
     # TinyStories: bytes of the official train file prefix to download and keep.
     subset_bytes: int = 32 * 1024 * 1024
     # Number of fixed validation windows used by the language-modeling benchmark.
@@ -76,9 +116,14 @@ class DataConfig:
     synthetic_keys: int = 16
     synthetic_pairs: int = 6
     synthetic_eval_samples: int = 4096
+    # Episodic paired-associate task parameters (Phase 2).
+    episodic_keys: int = 16
+    episodic_values: int = 16
+    episodic_pairs: int = 4          # experiences written per stream during training
+    episodic_eval_streams: int = 512  # streams scored at each evaluation
 
     def __post_init__(self) -> None:
-        if self.source not in ("tinystories", "synthetic"):
+        if self.source not in ("tinystories", "synthetic", "episodic"):
             raise ValueError(f"unknown data.source: {self.source!r}")
         if self.subset_bytes <= 0 or self.eval_windows <= 0:
             raise ValueError("data.subset_bytes and data.eval_windows must be positive")
@@ -86,11 +131,18 @@ class DataConfig:
             raise ValueError("synthetic task parameters must be positive")
         if self.synthetic_pairs > self.synthetic_keys:
             raise ValueError("data.synthetic_pairs cannot exceed data.synthetic_keys")
+        if self.episodic_keys <= 0 or self.episodic_values <= 0 or self.episodic_pairs <= 0:
+            raise ValueError("episodic task parameters must be positive")
+        if self.episodic_eval_streams <= 0:
+            raise ValueError("data.episodic_eval_streams must be positive")
+        if self.episodic_pairs > self.episodic_keys:
+            raise ValueError("data.episodic_pairs cannot exceed data.episodic_keys")
 
 
 @dataclass
 class TrainConfig:
-    # "full": all parameters trainable. "memory": cortex frozen, only memory layers train.
+    # "full": all parameters trainable. "memory": cortex frozen, only Phase 1 memory layers train.
+    # "hippocampus": cortex frozen, only the Phase 2 hippocampus trains.
     mode: str = "full"
     steps: int = 400
     batch_size: int = 32
@@ -108,7 +160,7 @@ class TrainConfig:
     deterministic: bool = True
 
     def __post_init__(self) -> None:
-        if self.mode not in ("full", "memory"):
+        if self.mode not in ("full", "memory", "hippocampus"):
             raise ValueError(f"unknown train.mode: {self.mode!r}")
         if self.steps <= 0 or self.batch_size <= 0 or self.seq_len <= 0:
             raise ValueError("train.steps, batch_size and seq_len must be positive")
@@ -126,6 +178,7 @@ class TrainConfig:
 class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    hippocampus: HippocampusConfig = field(default_factory=HippocampusConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
 
@@ -146,6 +199,19 @@ class Config:
         if self.train.mode == "memory":
             if not self.memory.enabled:
                 raise ValueError("train.mode='memory' requires memory.enabled=true")
+        if self.hippocampus.enabled:
+            if self.memory.enabled:
+                raise ValueError(
+                    "memory.enabled and hippocampus.enabled cannot be combined in Phase 2"
+                )
+            for d in self.hippocampus.tap_depths:
+                if not (0 <= d < self.model.n_layers):
+                    raise ValueError(
+                        f"hippocampus.tap_depths entry {d} is out of range for "
+                        f"n_layers={self.model.n_layers}"
+                    )
+        if self.train.mode == "hippocampus" and not self.hippocampus.enabled:
+            raise ValueError("train.mode='hippocampus' requires hippocampus.enabled=true")
         if self.data.source == "synthetic":
             expected = 2 * self.data.synthetic_keys + 2
             if self.model.vocab_size != expected:
@@ -159,6 +225,23 @@ class Config:
                     f"model.max_seq_len ({self.model.max_seq_len}) too small for synthetic "
                     f"sequence length {needed}"
                 )
+        if self.data.source == "episodic":
+            if self.hippocampus.enabled and self.hippocampus.use_episodic:
+                if self.data.episodic_pairs > self.hippocampus.n_slots:
+                    raise ValueError(
+                        f"data.episodic_pairs ({self.data.episodic_pairs}) exceeds episodic "
+                        f"memory capacity hippocampus.n_slots ({self.hippocampus.n_slots})"
+                    )
+            expected = self.data.episodic_keys + self.data.episodic_values + 1
+            if self.model.vocab_size != expected:
+                raise ValueError(
+                    f"episodic vocab_size must be episodic_keys+episodic_values+1 = {expected}, "
+                    f"got {self.model.vocab_size}"
+                )
+            if self.model.max_seq_len < 2:
+                raise ValueError("model.max_seq_len must be >= 2 for the episodic task")
+            if self.train.seq_len != 2:
+                raise ValueError("train.seq_len must be 2 for the episodic task")
         return self
 
     def to_dict(self) -> dict[str, Any]:

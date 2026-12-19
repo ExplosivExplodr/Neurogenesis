@@ -10,3 +10,4 @@ Foundation for a self-developing neural system:
 __version__ = "0.1.0"
 CHECKPOINT_FORMAT_VERSION = 1
 DATA_FORMAT_VERSION = 1
+EPISODIC_STATE_FORMAT_VERSION = 1

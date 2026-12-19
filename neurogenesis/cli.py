@@ -49,8 +49,7 @@ def cmd_eval(args) -> int:
     import torch
 
     from .data.lm import load_prepared
-    from .data.synthetic import synthetic_spec
-    from .eval import evaluate_language_model, evaluate_synthetic
+    from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
     from .seeding import resolve_device, set_seed
     from .train import build_model
 
@@ -60,8 +59,14 @@ def cmd_eval(args) -> int:
     model = build_model(cfg, device)
     meta, _ = load_into_model_simple(args.checkpoint, model)
     cfg_ckpt = Config.from_dict(meta["config"])
-    if cfg_ckpt.model != cfg.model or cfg_ckpt.memory != cfg.memory:
-        raise SystemExit("checkpoint model/memory config does not match the evaluation config")
+    if (
+        cfg_ckpt.model != cfg.model
+        or cfg_ckpt.memory != cfg.memory
+        or cfg_ckpt.hippocampus != cfg.hippocampus
+    ):
+        raise SystemExit(
+            "checkpoint model/memory/hippocampus config does not match the evaluation config"
+        )
 
     if cfg.data.source == "tinystories":
         data = load_prepared(cfg, args.root, verify=True, log=print)
@@ -74,12 +79,21 @@ def cmd_eval(args) -> int:
             n_windows=cfg.data.eval_windows,
             device=device,
         )
-    else:
+    elif cfg.data.source == "synthetic":
         val = evaluate_synthetic(
             model,
             cfg.data,
             n_samples=cfg.data.synthetic_eval_samples,
             batch_size=max(cfg.train.batch_size, 256),
+            device=device,
+        )
+    else:
+        val = evaluate_episodic(
+            model,
+            cfg.data,
+            n_streams=cfg.data.episodic_eval_streams,
+            n_pairs=int(cfg.data.episodic_pairs),
+            batch_size=min(128, max(1, cfg.train.batch_size)),
             device=device,
         )
     out = {"checkpoint": str(args.checkpoint), "step": meta["step"], "kind": meta["kind"], "metrics": val}
@@ -131,10 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="rebuild even if a matching prepared copy exists")
     p.set_defaults(func=cmd_prepare)
 
-    p = sub.add_parser("train", help="train a baseline or memory-layer model")
+    p = sub.add_parser("train", help="train a baseline, memory-layer or hippocampal model")
     add_common(p)
     p.add_argument("--run-dir", required=True, help="directory for run.json, metrics.jsonl, checkpoints")
-    p.add_argument("--init-from", default=None, help="baseline anchor checkpoint (for train.mode=memory)")
+    p.add_argument("--init-from", default=None, help="baseline anchor checkpoint (for train.mode=memory|hippocampus)")
     p.add_argument("--resume", default=None, help="resume from a checkpoint directory")
     p.add_argument(
         "--stop-at",

@@ -9,11 +9,12 @@ from pathlib import Path
 import torch
 
 from .config import Config
+from .data.episodic import episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
 from .data.synthetic import synthetic_train_batch
-from .model import PlasticLM
+from .model import HippocampalLM, PlasticLM
 from .seeding import configure_determinism, resolve_device, set_seed
-from .train import build_model, parameter_report, step_loss
+from .train import build_model, episodic_step_loss, parameter_report, step_loss
 
 
 def _sync(device: torch.device) -> None:
@@ -48,22 +49,25 @@ def probe(
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=cfg.train.lr, weight_decay=cfg.train.weight_decay)
 
-    def make_batch(i: int):
+    def compute_loss(i: int):
+        if cfg.data.source == "episodic":
+            batch = episodic_train_batch(cfg.data, cfg.train.batch_size, cfg.train.seed, i)
+            tokens = int(batch["experiences"].numel() + batch["queries"].numel())
+            return episodic_step_loss(model, cfg.data, batch, dev), tokens
         if cfg.data.source == "tinystories":
             x, y = sample_lm_batch(data.train_tokens, cfg.train.batch_size, cfg.train.seq_len, cfg.train.seed, i)
         else:
             x, y = synthetic_train_batch(cfg.data, cfg.train.batch_size, cfg.train.seed, i)
-        return x.to(dev), y.to(dev)
+        x, y = x.to(dev), y.to(dev)
+        return step_loss(model, cfg.data.source, x, y), int(x.numel())
 
     times: list[float] = []
     tokens_per_step = 0
     for i in range(warmup + iters):
-        x, y = make_batch(i)
-        tokens_per_step = int(x.numel())
         _sync(dev)
         t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
-        loss = step_loss(model, cfg.data.source, x, y)
+        loss, tokens_per_step = compute_loss(i)
         loss.backward()
         if cfg.train.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(trainable, cfg.train.grad_clip)
@@ -76,7 +80,7 @@ def probe(
     median = statistics.median(times)
     result = {
         "device": dev.type,
-        "kind": "plastic" if isinstance(model, PlasticLM) else "baseline",
+        "kind": "hippocampal" if isinstance(model, HippocampalLM) else ("plastic" if isinstance(model, PlasticLM) else "baseline"),
         "trainable": "memory" if cfg.train.mode == "memory" else "all",
         "params": params,
         "batch_size": cfg.train.batch_size,

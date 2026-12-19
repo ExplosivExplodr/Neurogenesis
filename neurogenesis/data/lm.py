@@ -80,14 +80,9 @@ def load_prepared(
     def _load(name: str, dtype) -> np.ndarray:
         path = directory / name
         size = path.stat().st_size
-        if name.endswith(".bin") and "token_bytes" in name:
-            count = meta["valid" if name.startswith("valid") else "train"]["tokens"]
-            arr = np.memmap(path, dtype=dtype, mode="r", shape=(count,))
-        elif name.endswith(".bin"):
-            count = meta["valid" if name.startswith("valid") else "train"]["tokens"]
-            arr = np.memmap(path, dtype=dtype, mode="r", shape=(count,))
-        else:  # pragma: no cover
-            arr = np.fromfile(path, dtype=dtype)
+        split = "valid" if name.startswith("valid") else "train"
+        count = int(meta[split]["tokens"])
+        arr = np.memmap(path, dtype=dtype, mode="r", shape=(count,))
         if arr.nbytes != size:
             raise ValueError(f"prepared data file {name} has unexpected size {size}")
         return arr

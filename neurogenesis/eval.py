@@ -101,3 +101,77 @@ def evaluate_synthetic(
         "samples": total,
         "seq_len": spec["seq_len"],
     }
+
+
+@torch.no_grad()
+def evaluate_episodic(
+    model: torch.nn.Module,
+    data_cfg: DataConfig,
+    *,
+    n_streams: int,
+    n_pairs: int,
+    batch_size: int,
+    device: torch.device,
+    seed: int = 24680,
+    memory_control: str = "none",
+) -> dict:
+    """Accuracy and loss of episodic retrieval on freshly sampled streams.
+
+    Streams are generated from a generator seeded only by `seed` (independent
+    of the model and of training state), so every model is scored on the same
+    held-out associations. No parameters are updated. Leaves the model in eval
+    mode; the episodic store is left cleared afterwards.
+
+    `memory_control="shuffle"` rotates the stored values within each stream so
+    every stored association is wrong while the inputs, encoders and retrieval
+    are unchanged. It is a control showing that accuracy depends on the content
+    actually retrieved, not on an auxiliary cue.
+    """
+    from .data.episodic import sample_episodic_streams
+    from .model import HippocampalLM
+
+    if memory_control not in ("none", "shuffle"):
+        raise ValueError(f"unknown memory_control: {memory_control!r}")
+    if memory_control == "shuffle" and int(n_pairs) < 2:
+        raise ValueError("memory_control='shuffle' requires n_pairs >= 2")
+    model.eval()
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+    correct = 0
+    total = 0
+    total_nats = 0.0
+    remaining = int(n_streams)
+    while remaining > 0:
+        b = min(int(batch_size), remaining)
+        remaining -= b
+        batch = sample_episodic_streams(data_cfg, b, n_pairs, gen)
+        exp_x = batch["experiences"].to(device)
+        q_x = batch["queries"].to(device)
+        ans = batch["answers"].to(device)
+        if isinstance(model, HippocampalLM):
+            model.reset_episodic(b, device=device)
+            if model.hippocampus.use_episodic:
+                keys, values = model.encode_experiences(exp_x)
+                keys = keys.reshape(b, n_pairs, -1)
+                values = values.reshape(b, n_pairs, -1)
+                if memory_control == "shuffle":
+                    values = values.roll(1, dims=1)
+                model.write_experiences(keys, values)
+            logits = model.query_with_feedback(q_x)
+        else:
+            logits = model(q_x)
+        if isinstance(logits, tuple):
+            logits = logits[0]
+        last = logits[:, -1, :].float()
+        total_nats += float(F.cross_entropy(last, ans, reduction="sum").item())
+        correct += int((last.argmax(dim=-1) == ans).sum().item())
+        total += int(ans.numel())
+    if isinstance(model, HippocampalLM):
+        model.hippocampus.clear_episodic()
+    return {
+        "accuracy": correct / total,
+        "loss": total_nats / total,
+        "streams": int(n_streams),
+        "pairs": int(n_pairs),
+        "queries": total,
+    }

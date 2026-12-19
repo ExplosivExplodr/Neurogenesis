@@ -1,0 +1,47 @@
+# TinyStories with a separate hippocampus on a frozen baseline anchor (LM diagnostic).
+# Run with --init-from <baseline checkpoint>; cortex weights stay frozen and are digest-checked.
+model:
+  vocab_size: 4096
+  d_model: 128
+  n_layers: 4
+  n_heads: 4
+  d_ff: 384
+  max_seq_len: 256
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: true
+  tap_depths: [0, 1, 3]
+  d_h: 64
+  n_slots: 16
+  n_assoc: 32
+  use_episodic: true
+  use_associative: true
+  gate_init: 0.0
+
+data:
+  source: tinystories
+  subset_bytes: 33554432
+  eval_windows: 64
+
+train:
+  mode: hippocampus
+  steps: 350
+  batch_size: 32
+  seq_len: 256
+  lr: 0.003
+  warmup_steps: 20
+  min_lr_ratio: 0.1
+  weight_decay: 0.0
+  grad_clip: 1.0
+  eval_every: 50
+  log_every: 25
+  save_every: 50
+  seed: 0
+  device: cpu
+  deterministic: true

@@ -1,6 +1,7 @@
 # Synthetic associative-recall task, plain baseline transformer (CPU reference run).
+# 8 keys, 3 key-value pairs, sequence [k1 v1 k2 v2 k3 v3 Q k_q] -> predict v_q.
 model:
-  vocab_size: 34          # 2 * synthetic_keys + 2
+  vocab_size: 18          # 2 * synthetic_keys + 2
   d_model: 64
   n_layers: 2
   n_heads: 4
@@ -19,23 +20,23 @@ memory:
 
 data:
   source: synthetic
-  synthetic_keys: 16
-  synthetic_pairs: 6
-  synthetic_eval_samples: 4096
+  synthetic_keys: 8
+  synthetic_pairs: 3
+  synthetic_eval_samples: 1024
 
 train:
   mode: full
-  steps: 1500
+  steps: 6000
   batch_size: 64
-  seq_len: 14          # 2 * synthetic_pairs + 2
+  seq_len: 8           # 2 * synthetic_pairs + 2
   lr: 0.003
-  warmup_steps: 75
-  min_lr_ratio: 0.1
+  warmup_steps: 300
+  min_lr_ratio: 0.03
   weight_decay: 0.05
   grad_clip: 1.0
-  eval_every: 250
-  log_every: 250
-  save_every: 250
+  eval_every: 500
+  log_every: 500
+  save_every: 1000
   seed: 0
   device: cpu
   deterministic: true

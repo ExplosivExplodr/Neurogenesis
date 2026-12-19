@@ -139,16 +139,36 @@ class TransformerLM(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(
-        self, idx: torch.Tensor, targets: torch.Tensor | None = None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    def encode(
+        self, idx: torch.Tensor, tap_depths: set[int] | list[int] | None = None
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Run the blocks and return (final hidden before norm, tapped block outputs).
+
+        `taps[depth]` is the hidden state right after block `depth` (0-based).
+        These are the representations the hippocampus reads; they are plain
+        tensors and do not modify the forward pass.
+        """
         if idx.size(1) > self.config.max_seq_len:
             raise ValueError(
                 f"sequence length {idx.size(1)} exceeds max_seq_len {self.config.max_seq_len}"
             )
+        depth_set = set(tap_depths) if tap_depths is not None else set()
+        if depth_set:
+            invalid = sorted(d for d in depth_set if not (0 <= d < len(self.blocks)))
+            if invalid:
+                raise ValueError(f"invalid tap depths {invalid} for n_layers={len(self.blocks)}")
         x = self.tok_emb(idx)
-        for block in self.blocks:
+        taps: dict[int, torch.Tensor] = {}
+        for depth, block in enumerate(self.blocks):
             x = block(x, self.rope_cos, self.rope_sin)
+            if depth in depth_set:
+                taps[depth] = x
+        return x, taps
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        x, _ = self.encode(idx)
         x = self.norm(x)
         logits = self.lm_head(x)
         if targets is None:

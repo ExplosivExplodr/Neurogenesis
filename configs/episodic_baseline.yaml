@@ -1,0 +1,42 @@
+# Episodic paired-associate recall, plain cortex baseline (no hippocampus).
+# Streams of 4 separate [key, value] experiences, then queries [<query>, key] -> value.
+model:
+  vocab_size: 33          # episodic_keys + episodic_values + 1 query marker
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  d_ff: 128
+  max_seq_len: 8
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+data:
+  source: episodic
+  episodic_keys: 16
+  episodic_values: 16
+  episodic_pairs: 4
+  episodic_eval_streams: 512
+
+train:
+  mode: full
+  steps: 3000
+  batch_size: 64          # streams per step; each stream has 4 experiences + 4 queries
+  seq_len: 2
+  lr: 0.003
+  warmup_steps: 150
+  min_lr_ratio: 0.05
+  weight_decay: 0.0
+  grad_clip: 1.0
+  eval_every: 500
+  log_every: 500
+  save_every: 1000
+  seed: 0
+  device: cpu
+  deterministic: true

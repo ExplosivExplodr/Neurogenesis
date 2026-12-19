@@ -1,6 +1,7 @@
 # Synthetic associative-recall task with identity-preserving memory layers (CPU reference run).
+# Same task and budget as synthetic_baseline.yaml; all parameters are trainable.
 model:
-  vocab_size: 34
+  vocab_size: 18
   d_model: 64
   n_layers: 2
   n_heads: 4
@@ -19,23 +20,23 @@ memory:
 
 data:
   source: synthetic
-  synthetic_keys: 16
-  synthetic_pairs: 6
-  synthetic_eval_samples: 4096
+  synthetic_keys: 8
+  synthetic_pairs: 3
+  synthetic_eval_samples: 1024
 
 train:
   mode: full
-  steps: 1500
+  steps: 6000
   batch_size: 64
-  seq_len: 14
+  seq_len: 8
   lr: 0.003
-  warmup_steps: 75
-  min_lr_ratio: 0.1
+  warmup_steps: 300
+  min_lr_ratio: 0.03
   weight_decay: 0.05
   grad_clip: 1.0
-  eval_every: 250
-  log_every: 250
-  save_every: 250
+  eval_every: 500
+  log_every: 500
+  save_every: 1000
   seed: 0
   device: cpu
   deterministic: true

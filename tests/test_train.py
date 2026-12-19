@@ -111,6 +111,7 @@ class TestTrainEndToEnd(unittest.TestCase):
         self.assertEqual(resumed["steps_completed"], 6)
         self.assertEqual(resumed["tokens_seen"], full["tokens_seen"])
         self.assertEqual(resumed["last_eval"]["synthetic_eval"], full["last_eval"]["synthetic_eval"])
+        self.assertEqual(resumed["last_eval"]["train_loss"], full["last_eval"]["train_loss"])
 
         a = load_checkpoint(self.tmp / "full" / "checkpoints" / "last")
         b = load_checkpoint(self.tmp / "resumed" / "checkpoints" / "last")
