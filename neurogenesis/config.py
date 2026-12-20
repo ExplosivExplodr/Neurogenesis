@@ -184,6 +184,95 @@ class ContinualConfig:
             raise ValueError("continual.weight_decay and grad_clip must be >= 0")
 
 
+STRUCTURAL_MODULE_TYPES = ("transformer_layer", "adapter", "memory_layer")
+
+
+@dataclass
+class StructuralConfig:
+    """Configuration for Phase 4 structural plasticity (controlled growth).
+
+    Growth candidates are new modules inserted into an `ExpandableLM` cortex at a
+    base-layer boundary (`after_base_depth`: -1 = before block 0, k = after block k).
+    Every new module is identity-preserving at insertion (its output projection is
+    zero-initialised), so the model's behaviour is unchanged until the new module
+    is trained. The hippocampus-based proposer ranks candidate (type, depth) pairs
+    and the validation pipeline accepts a candidate only if it improves the
+    validation metric by at least `min_relative_improvement`.
+    """
+
+    enabled: bool = False
+    allowed_types: list[str] = field(
+        default_factory=lambda: ["transformer_layer", "adapter", "memory_layer"]
+    )
+    # Base-layer boundaries where new modules may be inserted. None = every boundary.
+    candidate_depths: list[int] | None = None
+    adapter_hidden: int = 128
+    memory_n_slots: int = 32
+    memory_d_mem: int = 64
+    # Controlled module creation: hard budgets for what may be created.
+    max_new_params: int = 60000
+    max_extra_modules: int = 2
+    max_layer_increase: int = 1
+    # Training budget for the newly created module (base cortex stays frozen).
+    train_steps: int = 350
+    batch_size: int = 32
+    seq_len: int = 256
+    lr: float = 0.003
+    warmup_steps: int = 20
+    min_lr_ratio: float = 0.1
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    # Validation / acceptance.
+    min_relative_improvement: float = 1e-3
+    eval_windows: int = 64
+    seed: int = 0
+    max_rounds: int = 2
+    # Proposer probes the cortex with this batch of inputs to measure depth demand.
+    probe_batch_size: int = 8
+    probe_seq_len: int = 128
+    # Relative prior over module types (updated from validation outcomes at run time).
+    type_prior: dict[str, float] = field(
+        default_factory=lambda: {"transformer_layer": 1.0, "adapter": 0.7, "memory_layer": 0.5}
+    )
+
+    def __post_init__(self) -> None:
+        if self.candidate_depths is not None:
+            self.candidate_depths = [int(d) for d in self.candidate_depths]
+        if self.enabled:
+            if not self.allowed_types:
+                raise ValueError("structural.allowed_types must be non-empty when enabled")
+            unknown = [t for t in self.allowed_types if t not in STRUCTURAL_MODULE_TYPES]
+            if unknown:
+                raise ValueError(
+                    f"unknown structural.allowed_types {unknown}; allowed: {STRUCTURAL_MODULE_TYPES}"
+                )
+            if len(set(self.allowed_types)) != len(self.allowed_types):
+                raise ValueError("structural.allowed_types must not contain duplicates")
+            for t, v in self.type_prior.items():
+                if t not in STRUCTURAL_MODULE_TYPES:
+                    raise ValueError(f"unknown structural.type_prior key {t!r}")
+                if float(v) <= 0:
+                    raise ValueError("structural.type_prior values must be positive")
+            if self.adapter_hidden <= 0 or self.memory_n_slots <= 0 or self.memory_d_mem <= 0:
+                raise ValueError("structural module sizes must be positive")
+            if self.max_new_params <= 0 or self.max_extra_modules <= 0 or self.max_layer_increase < 0:
+                raise ValueError("structural budgets must be positive (max_layer_increase may be 0)")
+            if self.train_steps <= 0 or self.batch_size <= 0 or self.seq_len <= 0 or self.lr <= 0:
+                raise ValueError("structural training budget fields must be positive")
+            if self.warmup_steps < 0 or self.warmup_steps > self.train_steps:
+                raise ValueError("structural.warmup_steps must be in [0, train_steps]")
+            if not (0.0 <= self.min_lr_ratio <= 1.0):
+                raise ValueError("structural.min_lr_ratio must be in [0, 1]")
+            if self.weight_decay < 0 or self.grad_clip < 0:
+                raise ValueError("structural.weight_decay and grad_clip must be >= 0")
+            if self.eval_windows <= 0 or self.max_rounds <= 0:
+                raise ValueError("structural.eval_windows and max_rounds must be positive")
+            if self.probe_batch_size <= 0 or self.probe_seq_len <= 0:
+                raise ValueError("structural probe sizes must be positive")
+            if self.min_relative_improvement < 0:
+                raise ValueError("structural.min_relative_improvement must be >= 0")
+
+
 @dataclass
 class DataConfig:
     source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic" | "sessions"
@@ -280,6 +369,7 @@ class Config:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     hippocampus: HippocampusConfig = field(default_factory=HippocampusConfig)
     fast_weights: FastWeightsConfig = field(default_factory=FastWeightsConfig)
+    structural: StructuralConfig = field(default_factory=StructuralConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     continual: ContinualConfig = field(default_factory=ContinualConfig)
@@ -330,6 +420,31 @@ class Config:
                 )
         if self.train.mode == "fast" and not self.fast_weights.enabled:
             raise ValueError("train.mode='fast' requires fast_weights.enabled=true")
+        if self.structural.enabled:
+            if self.memory.enabled or self.hippocampus.enabled or self.fast_weights.enabled:
+                raise ValueError(
+                    "structural.enabled cannot be combined with memory.enabled, "
+                    "hippocampus.enabled or fast_weights.enabled in Phase 4"
+                )
+            depths = (
+                self.structural.candidate_depths
+                if self.structural.candidate_depths is not None
+                else list(range(-1, self.model.n_layers))
+            )
+            for d in depths:
+                if not (-1 <= d < self.model.n_layers):
+                    raise ValueError(
+                        f"structural.candidate_depths entry {d} is out of range for "
+                        f"n_layers={self.model.n_layers} (-1 = before block 0, "
+                        "0..n_layers-1 = after block k)"
+                    )
+            if len(set(depths)) != len(depths):
+                raise ValueError("structural.candidate_depths must not contain duplicates")
+            if self.structural.seq_len > self.model.max_seq_len:
+                raise ValueError(
+                    f"structural.seq_len ({self.structural.seq_len}) exceeds model.max_seq_len "
+                    f"({self.model.max_seq_len})"
+                )
         if self.data.source == "synthetic":
             expected = 2 * self.data.synthetic_keys + 2
             if self.model.vocab_size != expected:
