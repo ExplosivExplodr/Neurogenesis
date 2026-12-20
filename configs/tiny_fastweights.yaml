@@ -1,0 +1,48 @@
+# TinyStories cortex with a fast-weight memory layer on the token embeddings (Phase 3).
+# Same cortex and budget as configs/tiny.yaml for a matched comparison.
+model:
+  vocab_size: 4096
+  d_model: 128
+  n_layers: 4
+  n_heads: 4
+  d_ff: 384
+  max_seq_len: 256
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+fast_weights:
+  enabled: true
+  depths: [-1]
+  d_k: 32
+  decay_init: 0.95
+  gate_init: 0.0
+  init_std: 0.2
+
+data:
+  source: tinystories
+  subset_bytes: 33554432
+  eval_windows: 64
+
+train:
+  mode: full
+  steps: 400
+  batch_size: 32
+  seq_len: 256
+  lr: 0.003
+  warmup_steps: 40
+  min_lr_ratio: 0.1
+  weight_decay: 0.1
+  grad_clip: 1.0
+  eval_every: 100
+  log_every: 20
+  save_every: 100
+  seed: 0
+  device: cpu
+  deterministic: true

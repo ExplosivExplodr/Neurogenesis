@@ -49,7 +49,9 @@ def cmd_eval(args) -> int:
     import torch
 
     from .data.lm import load_prepared
+    from .data.sessions import make_sessions
     from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
+    from .learning_eval import evaluate_sessions
     from .seeding import resolve_device, set_seed
     from .train import build_model
 
@@ -63,9 +65,10 @@ def cmd_eval(args) -> int:
         cfg_ckpt.model != cfg.model
         or cfg_ckpt.memory != cfg.memory
         or cfg_ckpt.hippocampus != cfg.hippocampus
+        or cfg_ckpt.fast_weights != cfg.fast_weights
     ):
         raise SystemExit(
-            "checkpoint model/memory/hippocampus config does not match the evaluation config"
+            "checkpoint model/memory/hippocampus/fast_weights config does not match the evaluation config"
         )
 
     if cfg.data.source == "tinystories":
@@ -87,7 +90,7 @@ def cmd_eval(args) -> int:
             batch_size=max(cfg.train.batch_size, 256),
             device=device,
         )
-    else:
+    elif cfg.data.source == "episodic":
         val = evaluate_episodic(
             model,
             cfg.data,
@@ -96,6 +99,15 @@ def cmd_eval(args) -> int:
             batch_size=min(128, max(1, cfg.train.batch_size)),
             device=device,
         )
+    else:
+        sessions = make_sessions(cfg.data)
+        per_session = evaluate_sessions(model, sessions, device)
+        val = {
+            "sessions": [
+                {"session": s.index, **r} for s, r in zip(sessions, per_session)
+            ],
+            "average_accuracy": sum(r["accuracy"] for r in per_session) / len(per_session),
+        }
     out = {"checkpoint": str(args.checkpoint), "step": meta["step"], "kind": meta["kind"], "metrics": val}
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
