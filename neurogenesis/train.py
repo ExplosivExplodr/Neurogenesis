@@ -206,6 +206,10 @@ def train(
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     train_cfg = cfg.train
+    same_run = resume is not None and Path(resume).resolve() == (run_dir / "checkpoints/last").resolve()
+    if not same_run and any((run_dir / name).exists() for name in
+                            ("run.json", "summary.json", "metrics.jsonl", "checkpoints/last")):
+        raise FileExistsError(f"existing run in {run_dir}, use --resume or choose a new directory")
     device = resolve_device(train_cfg.device)
     configure_determinism(train_cfg.deterministic, device)
     set_seed(train_cfg.seed)
@@ -296,7 +300,13 @@ def train(
             )
         if train_cfg.mode in ("memory", "hippocampus", "fast"):
             model.freeze_cortex()
+            restored = state_dict_digest(model.cortex)
+            if resume_extra.get("cortex_digest_before", restored) != restored:
+                raise ValueError("resumed cortex differs from the frozen anchor")
+            cortex_digest_before = restored
         start_step = int(meta["step"])
+        if start_step >= (stop_at or train_cfg.steps):
+            raise ValueError("resume requires a target step beyond the saved step")
         tokens_seen = int(meta["tokens_seen"])
         resumed_from = str(resume)
         log(f"[train] resumed from {resume} at step {start_step} ({tokens_seen} tokens seen)")
@@ -307,10 +317,11 @@ def train(
         f"mode={train_cfg.mode} steps={start_step}->{train_cfg.steps} lr={train_cfg.lr}"
     )
 
-    if start_step == 0:
+    if start_step == 0 or not same_run:
         run_info = {
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "run_dir": str(run_dir),
+            "resumed_from": resumed_from,
             "config": cfg.to_dict(),
             "kind": kind,
             "trainable": trainable_scope,
@@ -325,13 +336,10 @@ def train(
     logger = _JsonlLogger(run_dir / "metrics.jsonl")
     ckpt_path = run_dir / "checkpoints" / "last"
 
-    best: dict = {}
+    best: dict = dict(resume_extra.get("best", {}))
     last_eval: dict | None = None
     running_loss = 0.0
     running_count = 0
-    if resumed_from is not None and train_cfg.mode in ("memory", "hippocampus", "fast"):
-        if resume_extra.get("cortex_digest_before") and cortex_digest_before is None:
-            cortex_digest_before = str(resume_extra["cortex_digest_before"])
     if resumed_from is not None:
         # Continue the logging-window loss average so resumed runs report the same train_loss.
         running_loss = float(resume_extra.get("running_loss", 0.0) or 0.0)
@@ -341,10 +349,7 @@ def train(
     window_start = time.perf_counter()
     train_start = window_start
     tokens_at_window = tokens_seen
-    if resumed_from is None and start_step == 0:
-        # Truncate stale metrics from an earlier run in the same run_dir.
-        if (run_dir / "metrics.jsonl").exists():
-            (run_dir / "metrics.jsonl").write_text("", encoding="utf-8")
+    # A fresh run never truncates an existing metrics stream.
 
     model.train()
     end_step = train_cfg.steps if stop_at is None else stop_at
@@ -523,6 +528,7 @@ def train(
                 "elapsed_s": elapsed,
                 "running_loss": carry_loss,
                 "running_count": carry_count,
+                "best": best,
             }
             if cortex_digest_before is not None:
                 extra["cortex_digest_before"] = cortex_digest_before
@@ -543,10 +549,11 @@ def train(
             )
             log(f"[train] saved checkpoint -> {ckpt_path} (step {completed})")
 
-        running_loss = 0.0
-        running_count = 0
-        window_start = now
-        tokens_at_window = tokens_seen
+        if is_eval or is_log:
+            running_loss = 0.0
+            running_count = 0
+            window_start = now
+            tokens_at_window = tokens_seen
 
     cortex_intact: bool | None = None
     if cortex_digest_before is not None:
