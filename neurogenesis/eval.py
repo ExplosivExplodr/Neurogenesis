@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from .config import DataConfig
 from .data.lm import evalbatch_starts
+from .data.multidomain import DOMAIN_INDEX, sample_multidomain_batch, multidomain_spec
 from .data.synthetic import sample_synthetic_batch, synthetic_spec
 
 
@@ -99,6 +100,66 @@ def evaluate_synthetic(
         "accuracy": correct / total,
         "loss": total_nats / total,
         "samples": total,
+        "seq_len": spec["seq_len"],
+    }
+
+
+@torch.no_grad()
+def evaluate_multidomain(
+    model: torch.nn.Module,
+    data_cfg: DataConfig,
+    *,
+    n_samples: int,
+    batch_size: int,
+    device: torch.device,
+    seed: int = 13579,
+    domains: list[str] | None = None,
+) -> dict:
+    """Accuracy and loss of the final-position answer per multi-domain rule.
+
+    Each domain is evaluated on its own fixed stream of examples generated from
+    a generator seeded only by `seed` and the domain id, so every model is
+    scored on the identical examples. Leaves the model in eval mode.
+    """
+    model.eval()
+    spec = multidomain_spec(data_cfg)
+    requested = list(domains) if domains is not None else list(spec["domains"])
+    per_domain: dict[str, dict] = {}
+    total_correct = 0
+    total = 0
+    total_nats = 0.0
+    for name in requested:
+        if name not in DOMAIN_INDEX:
+            raise ValueError(f"unknown domain {name!r}")
+        gen = torch.Generator()
+        gen.manual_seed((int(seed) * 1009 + DOMAIN_INDEX[name] * 7919 + 17) % (2**63 - 1))
+        correct = 0
+        seen = 0
+        nats = 0.0
+        while seen < int(n_samples):
+            b = min(int(batch_size), int(n_samples) - seen)
+            x, answer, _ = sample_multidomain_batch(data_cfg, b, gen, domains=[name])
+            logits = model(x.to(device))
+            if isinstance(logits, tuple):
+                logits = logits[0]
+            last = logits[:, -1, :].float()
+            ans = answer.to(device)
+            nats += float(F.cross_entropy(last, ans, reduction="sum").item())
+            correct += int((last.argmax(dim=-1) == ans).sum().item())
+            seen += b
+        per_domain[name] = {
+            "accuracy": correct / seen,
+            "loss": nats / seen,
+            "samples": seen,
+        }
+        total_correct += correct
+        total_nats += nats
+        total += seen
+    return {
+        "accuracy": total_correct / total,
+        "loss": total_nats / total,
+        "samples": total,
+        "per_domain": per_domain,
         "seq_len": spec["seq_len"],
     }
 

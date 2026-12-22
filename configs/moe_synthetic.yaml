@@ -1,0 +1,82 @@
+# Phase 5 dynamic MoE on the synthetic associative-recall task (cheap expert creation checks).
+model:
+  vocab_size: 18
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  d_ff: 128
+  max_seq_len: 32
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+fast_weights:
+  enabled: false
+
+structural:
+  enabled: false
+
+moe:
+  enabled: true
+  depths: [-1]
+  allowed_kinds: [adapter, memory_layer, transformer_layer]
+  initial_kinds: [transformer_layer]
+  adapter_hidden: 64
+  memory_n_slots: 32
+  memory_d_mem: 32
+  router: hippocampal
+  router_d_h: 32
+  router_n_assoc: 8
+  balance_weight: 0.0
+  max_experts: 2
+  max_new_params: 50000
+  max_rounds: 2
+  train_steps: 1500
+  batch_size: 64
+  seq_len: 8
+  lr: 0.003
+  warmup_steps: 75
+  min_lr_ratio: 0.1
+  weight_decay: 0.05
+  grad_clip: 1.0
+  router_steps: 600
+  router_lr: 0.01
+  router_warmup_steps: 50
+  min_relative_improvement: 0.001
+  eval_windows: 64
+  seed: 0
+  probe_batch_size: 16
+  probe_seq_len: 8
+  kind_prior:
+    transformer_layer: 1.0
+    adapter: 0.7
+    memory_layer: 0.5
+
+data:
+  source: synthetic
+  synthetic_keys: 8
+  synthetic_pairs: 3
+  synthetic_eval_samples: 1024
+
+train:
+  mode: full
+  steps: 1500
+  batch_size: 64
+  seq_len: 8
+  lr: 0.003
+  warmup_steps: 75
+  min_lr_ratio: 0.03
+  weight_decay: 0.05
+  grad_clip: 1.0
+  eval_every: 500
+  log_every: 500
+  save_every: 1000
+  seed: 0
+  device: cpu
+  deterministic: true

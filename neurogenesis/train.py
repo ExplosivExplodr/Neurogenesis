@@ -22,9 +22,15 @@ from .checkpoint import (
 from .config import Config
 from .data.episodic import episodic_spec, episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
+from .data.multidomain import multidomain_spec, multidomain_train_batch
 from .data.sessions import sessions_fingerprint
 from .data.synthetic import synthetic_spec, synthetic_train_batch
-from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
+from .eval import (
+    evaluate_episodic,
+    evaluate_language_model,
+    evaluate_multidomain,
+    evaluate_synthetic,
+)
 from .model import FastWeightLM, HippocampalLM, PlasticLM, TransformerLM
 from .seeding import configure_determinism, resolve_device, set_seed
 
@@ -135,6 +141,8 @@ def data_fingerprint_for(cfg: Config, data=None) -> str:
         )
     elif cfg.data.source == "sessions":
         return sessions_fingerprint(cfg.data)
+    elif cfg.data.source == "multidomain":
+        spec = multidomain_spec(cfg.data)
     else:
         spec = synthetic_spec(cfg.data)
     blob = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -180,6 +188,11 @@ def train(
         raise ValueError(
             "data.source='sessions' is the Phase 3 continual-learning task; run it with "
             "neurogenesis.consolidation.consolidate_sessions / ContinualTrainer (or scripts/run_phase3.py)"
+        )
+    if cfg.moe.enabled:
+        raise ValueError(
+            "moe.enabled models are managed through neurogenesis.moe.MoEManager / MoELM, "
+            "not the baseline train() loop"
         )
     if init_from is not None and resume is not None:
         raise ValueError("pass either init_from (fresh run from an anchor) or resume, not both")
@@ -349,6 +362,12 @@ def train(
                 )
                 x, y = x.to(device), y.to(device)
                 batch_tokens = int(y.numel())
+            elif cfg.data.source == "multidomain":
+                x, y, _ = multidomain_train_batch(
+                    cfg.data, train_cfg.batch_size, train_cfg.seed, step
+                )
+                x, y = x.to(device), y.to(device)
+                batch_tokens = int(x.numel())
             else:
                 x, y = synthetic_train_batch(cfg.data, train_cfg.batch_size, train_cfg.seed, step)
                 x, y = x.to(device), y.to(device)
@@ -414,6 +433,18 @@ def train(
                 if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
                     best["best_accuracy"] = val["accuracy"]
                     best["best_step"] = completed
+            elif cfg.data.source == "multidomain":
+                val = evaluate_multidomain(
+                    model,
+                    cfg.data,
+                    n_samples=cfg.data.multidomain_eval_samples,
+                    batch_size=max(train_cfg.batch_size, 256),
+                    device=device,
+                )
+                record["multidomain_eval"] = val
+                if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
+                    best["best_accuracy"] = val["accuracy"]
+                    best["best_step"] = completed
             else:
                 val = evaluate_episodic(
                     model,
@@ -434,7 +465,15 @@ def train(
             elif isinstance(model, FastWeightLM):
                 record["fast_weights"] = model.gate_values()
             last_eval = {"step": completed, "train_loss": record["train_loss"]}
-            for key in ("val", "synthetic_eval", "episodic_eval", "gates", "hippocampus", "fast_weights"):
+            for key in (
+                "val",
+                "synthetic_eval",
+                "multidomain_eval",
+                "episodic_eval",
+                "gates",
+                "hippocampus",
+                "fast_weights",
+            ):
                 if key in record:
                     last_eval[key] = record[key]
             model.train()
@@ -447,6 +486,16 @@ def train(
             elif "synthetic_eval" in record:
                 log(
                     f"[eval] step {completed}: synth_acc={val['accuracy']:.4f} synth_loss={val['loss']:.4f} "
+                    f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
+                    f"({record['tokens_per_s']:.0f} tok/s)"
+                )
+            elif "multidomain_eval" in record:
+                per = " ".join(
+                    f"{k}={v['accuracy']:.3f}" for k, v in val["per_domain"].items()
+                )
+                log(
+                    f"[eval] step {completed}: multidomain_acc={val['accuracy']:.4f} "
+                    f"multidomain_loss={val['loss']:.4f} [{per}] "
                     f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
                     f"({record['tokens_per_s']:.0f} tok/s)"
                 )

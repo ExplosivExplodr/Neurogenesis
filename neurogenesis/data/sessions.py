@@ -2,9 +2,7 @@
 
 A *session* fixes a small set of associations: key token -> value token. Sessions
 use disjoint keys, so learning a later session need not conflict with earlier
-ones at the level of inputs — any forgetting comes from the parameter update
-itself (catastrophic forgetting).
-
+ones at the level of inputs.
 Vocabulary layout: keys `[0, K)`, values `[K, K + V)`, query marker `K + V`.
 A query is the 2-token sequence `[<query>, key]`; the target is the value
 associated with that key in the session. All associations are sampled once from

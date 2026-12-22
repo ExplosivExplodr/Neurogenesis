@@ -1,6 +1,14 @@
 from .fast_weights import FastWeightLM, FastWeightMemory
 from .hippocampus import HippocampalLM, Hippocampus
 from .memory import MemoryLayer, MemoryModule, PlasticLM
+from .moe import (
+    HippocampalRouter,
+    MLPRouter,
+    MoELayer,
+    MoELM,
+    count_expert_params,
+    make_expert,
+)
 from .structural import (
     ExpandableBlock,
     ExpandableLM,
@@ -19,6 +27,12 @@ __all__ = [
     "HippocampalLM",
     "FastWeightMemory",
     "FastWeightLM",
+    "HippocampalRouter",
+    "MLPRouter",
+    "MoELayer",
+    "MoELM",
+    "make_expert",
+    "count_expert_params",
     "ExpandableBlock",
     "ExpandableLM",
     "ResidualAdapter",

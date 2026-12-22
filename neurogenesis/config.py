@@ -1,4 +1,4 @@
-"""Typed, validated configuration for Neurogenesis (Phases 1-3)."""
+"""Typed, validated configuration for Neurogenesis (Phases 1-5)."""
 
 from __future__ import annotations
 
@@ -274,8 +274,135 @@ class StructuralConfig:
 
 
 @dataclass
+class MoEConfig:
+    """Configuration for Phase 5 dynamic Mixture-of-Experts.
+
+    A `MoELM` wraps a frozen-or-trainable `TransformerLM` cortex and places
+    gated residual expert mixtures after selected base blocks (`depths`). Each
+    expert is an identity-preserving residual module (`adapter`,
+    `memory_layer` or `transformer_layer`) with its own routing gate:
+
+        y = h + sum_i gate_i(x) * (expert_i(h) - h)
+
+    `gate_i` is an independent sigmoid of a routing logit, so adding a new
+    expert (whose residual delta is exactly zero at insertion) leaves the
+    model's output bitwise unchanged regardless of the routing logits.
+
+    Routing logits come from a `HippocampalRouter` (Phase 2 `Hippocampus` tap
+    fusion + associative read + learned expert keys) by default; `router="mlp"`
+    is a plain-hidden-state control. Dynamic expert creation is governed by
+    `MoEManager` using the same validation/rollback discipline as Phase 4.
+    """
+
+    enabled: bool = False
+    # Base-layer boundaries where an MoE layer is placed (-1 = before block 0, k = after block k).
+    depths: list[int] = field(default_factory=lambda: [-1])
+    allowed_kinds: list[str] = field(
+        default_factory=lambda: ["adapter", "memory_layer", "transformer_layer"]
+    )
+    # Expert kinds created at construction (one split per depth).
+    initial_kinds: list[str] = field(default_factory=lambda: ["adapter"])
+    adapter_hidden: int = 128
+    memory_n_slots: int = 32
+    memory_d_mem: int = 64
+    router: str = "hippocampal"  # "hippocampal" | "mlp"
+    router_d_h: int = 32
+    router_n_assoc: int = 8
+    # Weight of the router regularizers (gate-mass + load-balance penalties).
+    balance_weight: float = 0.0
+    # Controlled creation budgets (per layer total experts, per-expert params).
+    max_experts: int = 2
+    max_new_params: int = 60000
+    max_rounds: int = 1
+    # Training budget for a newly created expert (everything else stays frozen).
+    train_steps: int = 350
+    batch_size: int = 32
+    seq_len: int = 256
+    lr: float = 0.003
+    warmup_steps: int = 20
+    min_lr_ratio: float = 0.1
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    # Router-only training budget (used by the specialization benchmark).
+    router_steps: int = 300
+    router_lr: float = 0.01
+    router_warmup_steps: int = 20
+    # Validation / acceptance.
+    min_relative_improvement: float = 1e-3
+    eval_windows: int = 64
+    seed: int = 0
+    probe_batch_size: int = 8
+    probe_seq_len: int = 128
+    kind_prior: dict[str, float] = field(
+        default_factory=lambda: {"adapter": 1.0, "memory_layer": 0.7, "transformer_layer": 0.5}
+    )
+
+    def __post_init__(self) -> None:
+        self.depths = [int(d) for d in self.depths]
+        if self.enabled:
+            if not self.depths:
+                raise ValueError("moe.depths must be non-empty when enabled")
+            if len(set(self.depths)) != len(self.depths):
+                raise ValueError("moe.depths must not contain duplicates")
+            if not self.allowed_kinds:
+                raise ValueError("moe.allowed_kinds must be non-empty when enabled")
+            unknown = [k for k in self.allowed_kinds if k not in STRUCTURAL_MODULE_TYPES]
+            if unknown:
+                raise ValueError(
+                    f"unknown moe.allowed_kinds {unknown}; allowed: {STRUCTURAL_MODULE_TYPES}"
+                )
+            if len(set(self.allowed_kinds)) != len(self.allowed_kinds):
+                raise ValueError("moe.allowed_kinds must not contain duplicates")
+            if not self.initial_kinds:
+                raise ValueError("moe.initial_kinds must be non-empty when enabled")
+            bad_init = [k for k in self.initial_kinds if k not in self.allowed_kinds]
+            if bad_init:
+                raise ValueError(
+                    f"moe.initial_kinds {bad_init} must be a subset of moe.allowed_kinds"
+                )
+            for k, v in self.kind_prior.items():
+                if k not in STRUCTURAL_MODULE_TYPES:
+                    raise ValueError(f"unknown moe.kind_prior key {k!r}")
+                if float(v) <= 0:
+                    raise ValueError("moe.kind_prior values must be positive")
+            if self.router not in ("hippocampal", "mlp"):
+                raise ValueError("moe.router must be 'hippocampal' or 'mlp'")
+            if self.adapter_hidden <= 0 or self.memory_n_slots <= 0 or self.memory_d_mem <= 0:
+                raise ValueError("moe module sizes must be positive")
+            if self.router_d_h <= 0 or self.router_n_assoc < 0:
+                raise ValueError("moe.router_d_h must be positive and router_n_assoc >= 0")
+            if self.router == "hippocampal" and self.router_n_assoc <= 0:
+                raise ValueError("moe.router='hippocampal' requires router_n_assoc > 0")
+            if self.max_experts < len(self.initial_kinds):
+                raise ValueError(
+                    f"moe.max_experts ({self.max_experts}) < len(initial_kinds) "
+                    f"({len(self.initial_kinds)})"
+                )
+            if self.max_new_params <= 0 or self.max_rounds <= 0:
+                raise ValueError("moe.max_new_params and moe.max_rounds must be positive")
+            if self.train_steps <= 0 or self.batch_size <= 0 or self.seq_len <= 0 or self.lr <= 0:
+                raise ValueError("moe training budget fields must be positive")
+            if self.warmup_steps < 0 or self.warmup_steps > self.train_steps:
+                raise ValueError("moe.warmup_steps must be in [0, train_steps]")
+            if not (0.0 <= self.min_lr_ratio <= 1.0):
+                raise ValueError("moe.min_lr_ratio must be in [0, 1]")
+            if self.router_steps <= 0 or self.router_lr <= 0:
+                raise ValueError("moe.router_steps and moe.router_lr must be positive")
+            if self.router_warmup_steps < 0 or self.router_warmup_steps > self.router_steps:
+                raise ValueError("moe.router_warmup_steps must be in [0, router_steps]")
+            if self.weight_decay < 0 or self.grad_clip < 0:
+                raise ValueError("moe.weight_decay and moe.grad_clip must be >= 0")
+            if self.balance_weight < 0:
+                raise ValueError("moe.balance_weight must be >= 0")
+            if self.eval_windows <= 0 or self.probe_batch_size <= 0 or self.probe_seq_len <= 0:
+                raise ValueError("moe evaluation/probe sizes must be positive")
+            if self.min_relative_improvement < 0:
+                raise ValueError("moe.min_relative_improvement must be >= 0")
+
+
+@dataclass
 class DataConfig:
-    source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic" | "sessions"
+    source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic" | "sessions" | "multidomain"
     # TinyStories: bytes of the official train file prefix to download and keep.
     subset_bytes: int = 32 * 1024 * 1024
     # Number of fixed validation windows used by the language-modeling benchmark.
@@ -295,9 +422,16 @@ class DataConfig:
     continual_sessions: int = 3
     continual_pairs: int = 8         # associations fixed per session
     continual_seed: int = 1234
+    # Multi-domain synthetic task (Phase 5 MoE specialization/cooperation).
+    multidomain_keys: int = 8
+    multidomain_pairs: int = 3
+    multidomain_domains: list[str] = field(
+        default_factory=lambda: ["recall", "first", "repeat"]
+    )
+    multidomain_eval_samples: int = 512
 
     def __post_init__(self) -> None:
-        if self.source not in ("tinystories", "synthetic", "episodic", "sessions"):
+        if self.source not in ("tinystories", "synthetic", "episodic", "sessions", "multidomain"):
             raise ValueError(f"unknown data.source: {self.source!r}")
         if self.subset_bytes <= 0 or self.eval_windows <= 0:
             raise ValueError("data.subset_bytes and data.eval_windows must be positive")
@@ -325,6 +459,22 @@ class DataConfig:
                 "data.continual_sessions * data.continual_pairs cannot exceed data.continual_keys "
                 "(sessions use disjoint keys)"
             )
+        if self.multidomain_keys <= 0 or self.multidomain_pairs <= 0:
+            raise ValueError("multidomain task parameters must be positive")
+        if self.multidomain_pairs > self.multidomain_keys:
+            raise ValueError("data.multidomain_pairs cannot exceed data.multidomain_keys")
+        if self.multidomain_eval_samples <= 0:
+            raise ValueError("data.multidomain_eval_samples must be positive")
+        valid_domains = ("recall", "first", "repeat")
+        if not self.multidomain_domains:
+            raise ValueError("data.multidomain_domains must be non-empty")
+        unknown_domains = [d for d in self.multidomain_domains if d not in valid_domains]
+        if unknown_domains:
+            raise ValueError(
+                f"unknown data.multidomain_domains {unknown_domains}; allowed: {valid_domains}"
+            )
+        if len(set(self.multidomain_domains)) != len(self.multidomain_domains):
+            raise ValueError("data.multidomain_domains must not contain duplicates")
 
 
 @dataclass
@@ -370,6 +520,7 @@ class Config:
     hippocampus: HippocampusConfig = field(default_factory=HippocampusConfig)
     fast_weights: FastWeightsConfig = field(default_factory=FastWeightsConfig)
     structural: StructuralConfig = field(default_factory=StructuralConfig)
+    moe: MoEConfig = field(default_factory=MoEConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     continual: ContinualConfig = field(default_factory=ContinualConfig)
@@ -445,6 +596,28 @@ class Config:
                     f"structural.seq_len ({self.structural.seq_len}) exceeds model.max_seq_len "
                     f"({self.model.max_seq_len})"
                 )
+        if self.moe.enabled:
+            if (
+                self.memory.enabled
+                or self.hippocampus.enabled
+                or self.fast_weights.enabled
+                or self.structural.enabled
+            ):
+                raise ValueError(
+                    "moe.enabled cannot be combined with memory.enabled, hippocampus.enabled, "
+                    "fast_weights.enabled or structural.enabled in Phase 5"
+                )
+            for d in self.moe.depths:
+                if not (-1 <= d < self.model.n_layers):
+                    raise ValueError(
+                        f"moe.depths entry {d} is out of range for n_layers={self.model.n_layers} "
+                        "(-1 = before block 0 / on embeddings, 0..n_layers-1 = after base block k)"
+                    )
+            if self.moe.seq_len > self.model.max_seq_len:
+                raise ValueError(
+                    f"moe.seq_len ({self.moe.seq_len}) exceeds model.max_seq_len "
+                    f"({self.model.max_seq_len})"
+                )
         if self.data.source == "synthetic":
             expected = 2 * self.data.synthetic_keys + 2
             if self.model.vocab_size != expected:
@@ -497,6 +670,19 @@ class Config:
                 raise ValueError(
                     "data.source='sessions' (Phase 3 consolidation) requires a plain cortex or "
                     "fast-weight cortex; memory/hippocampus systems are not combined with it"
+                )
+        if self.data.source == "multidomain":
+            expected = 2 * self.data.multidomain_keys + 4
+            if self.model.vocab_size != expected:
+                raise ValueError(
+                    f"multidomain vocab_size must be 2*multidomain_keys+4 = {expected}, "
+                    f"got {self.model.vocab_size}"
+                )
+            needed = 2 * self.data.multidomain_pairs + 2
+            if self.model.max_seq_len < needed:
+                raise ValueError(
+                    f"model.max_seq_len ({self.model.max_seq_len}) too small for multidomain "
+                    f"sequence length {needed}"
                 )
         return self
 
