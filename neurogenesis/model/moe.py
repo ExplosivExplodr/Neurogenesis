@@ -125,8 +125,9 @@ class _BaseRouter(nn.Module):
     def add_expert(self, expert_id: str) -> None:
         if expert_id in self.expert_keys:
             raise ValueError(f"router already has expert {expert_id!r}")
-        self.expert_keys[expert_id] = nn.Parameter(torch.randn(self.d_h) * 0.02)
-        self.expert_bias[expert_id] = nn.Parameter(torch.zeros(()))
+        ref = self.context_mixer.q.weight
+        self.expert_keys[expert_id] = nn.Parameter((torch.randn(self.d_h) * 0.02).to(ref))
+        self.expert_bias[expert_id] = nn.Parameter(ref.new_zeros(()))
 
     def remove_expert(self, expert_id: str) -> None:
         if expert_id not in self.expert_keys:
@@ -278,6 +279,8 @@ class MoELayer(nn.Module):
                 raise ValueError(f"expert id must look like 'e<number>', got {eid!r}")
             self._next_index = max(self._next_index, int(eid[1:]) + 1)
         module = make_expert(kind, self.model_config, self.moe_config)
+        module.to(self.router.context_mixer.q.weight)
+        module.train(self.training)
         self.experts[eid] = module
         self.expert_kinds[eid] = kind
         self._order.append(eid)
@@ -399,8 +402,9 @@ class MoELM(nn.Module):
                 f"architecture layers {sorted(layers)} do not match configured depths "
                 f"{sorted(model.moe.keys())}"
             )
-        seen_expert_ids: set[str] = set()
         for lid in model.moe.keys():
+            # IDs are local to a layer: d-1.e0 and d1.e0 are different experts.
+            seen_expert_ids: set[str] = set()
             spec = layers[lid]
             if not isinstance(spec, dict) or "experts" not in spec:
                 raise ValueError(f"architecture layer {lid!r} must contain 'experts'")

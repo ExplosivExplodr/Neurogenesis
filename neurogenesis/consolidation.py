@@ -26,6 +26,7 @@ The consolidation loop processes paired-associate sessions one at a time:
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 
 import torch
@@ -272,6 +273,9 @@ class ContinualTrainer:
         pre_accuracies: list[float] = []
         session_results: list[dict] = []
         replay_pool: list[tuple[int, int]] = []
+        replay_rng = random.Random(self.cfg.train.seed)
+        capacity = self.cc.replay_capacity
+        observed = 0
 
         for i, session in enumerate(self.sessions):
             # Accuracy on this session before it is trained (learning-gain baseline).
@@ -317,7 +321,20 @@ class ContinualTrainer:
                     fisher = [d * old + (1.0 - d) * new for old, new in zip(fisher, new_fisher)]
                 ewc_ref = self._trainable_snapshot()
             if use_replay:
-                replay_pool.extend(session.pairs)
+                # Never backfill withheld or rejected signals from the answer key.
+                supplied = list(session.pairs) if signals is None else signals
+                if self.cc.verify_signals:
+                    supplied, _ = verify_signals(session, supplied)
+                for key, value in supplied:
+                    pair = (int(key), int(value))
+                    observed += 1
+                    if capacity is None or len(replay_pool) < capacity:
+                        replay_pool.append(pair)
+                    elif capacity:
+                        # Uniform reservoir over all observed signals so far.
+                        slot = replay_rng.randrange(observed)
+                        if slot < capacity:
+                            replay_pool[slot] = pair
 
         metrics = continual_metrics(history, pre_accuracies)
         return ContinualResult(

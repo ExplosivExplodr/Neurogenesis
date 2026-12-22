@@ -1,4 +1,4 @@
-"""Typed, validated configuration for Neurogenesis (Phases 1-5)."""
+"""Typed, validated configuration for Neurogenesis (Phases 1-6)."""
 
 from __future__ import annotations
 
@@ -165,11 +165,16 @@ class ContinualConfig:
     l2sp_lambda: float = 0.1
     fisher_decay: float = 0.5
     verify_signals: bool = True
+    replay_capacity: int | None = None  # total pairs, unlimited by default
 
     def __post_init__(self) -> None:
         methods = ("plain", "ewc", "l2sp", "replay", "ewc_replay", "l2sp_replay")
         if self.method not in methods:
             raise ValueError(f"unknown continual.method: {self.method!r} (choose from {methods})")
+        if self.replay_capacity is not None and (
+            type(self.replay_capacity) is not int or self.replay_capacity < 0
+        ):
+            raise ValueError("continual.replay_capacity must be a nonnegative integer or null")
         if self.steps_per_session <= 0 or self.batch_size <= 0 or self.lr <= 0:
             raise ValueError("continual.steps_per_session, batch_size and lr must be positive")
         if self.warmup_steps < 0 or self.warmup_steps > self.steps_per_session:
@@ -402,7 +407,7 @@ class MoEConfig:
 
 @dataclass
 class DataConfig:
-    source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic" | "sessions" | "multidomain"
+    source: str = "tinystories"  # also synthetic, episodic, sessions, multidomain or local_bytes
     # TinyStories: bytes of the official train file prefix to download and keep.
     subset_bytes: int = 32 * 1024 * 1024
     # Number of fixed validation windows used by the language-modeling benchmark.
@@ -431,11 +436,11 @@ class DataConfig:
     multidomain_eval_samples: int = 512
 
     def __post_init__(self) -> None:
-        if self.source not in ("tinystories", "synthetic", "episodic", "sessions", "multidomain"):
+        if self.source not in ("tinystories", "synthetic", "episodic", "sessions", "multidomain", "local_bytes"):
             raise ValueError(f"unknown data.source: {self.source!r}")
         if self.subset_bytes <= 0 or self.eval_windows <= 0:
             raise ValueError("data.subset_bytes and data.eval_windows must be positive")
-        if self.synthetic_keys <= 0 or self.synthetic_pairs <= 0:
+        if min(self.synthetic_keys, self.synthetic_pairs, self.synthetic_eval_samples) <= 0:
             raise ValueError("synthetic task parameters must be positive")
         if self.synthetic_pairs > self.synthetic_keys:
             raise ValueError("data.synthetic_pairs cannot exceed data.synthetic_keys")
@@ -511,6 +516,8 @@ class TrainConfig:
             raise ValueError("train.min_lr_ratio must be in [0, 1]")
         if self.warmup_steps < 0:
             raise ValueError("train.warmup_steps must be >= 0")
+        if min(self.log_every, self.save_every, self.eval_every) <= 0:
+            raise ValueError("train.log_every, save_every and eval_every must be positive")
 
 
 @dataclass
@@ -618,6 +625,8 @@ class Config:
                     f"moe.seq_len ({self.moe.seq_len}) exceeds model.max_seq_len "
                     f"({self.model.max_seq_len})"
                 )
+        if self.data.source == "local_bytes" and (self.model.vocab_size != 256 or not self.moe.enabled):
+            raise ValueError("local_bytes requires a byte vocabulary of 256 and an MoE model")
         if self.data.source == "synthetic":
             expected = 2 * self.data.synthetic_keys + 2
             if self.model.vocab_size != expected:

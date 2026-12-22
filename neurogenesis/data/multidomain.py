@@ -67,22 +67,15 @@ def sample_multidomain_batch(
     values = torch.randint(0, n_keys, (b, n_pairs), generator=generator) + n_keys
     query_slot = torch.randint(0, n_pairs, (b,), generator=generator)
     choice = torch.randint(0, len(allowed), (b,), generator=generator)
-    domain_names = [allowed[int(i)] for i in choice.tolist()]
-    domain_id = torch.tensor([DOMAIN_INDEX[name] for name in domain_names], dtype=torch.long)
-
+    # Keep the RNG calls and canonical IDs stable for existing checkpoints.
+    domain_id = torch.tensor([DOMAIN_INDEX[name] for name in allowed], dtype=torch.long)[choice]
+    marker = 2 * n_keys + domain_id
     rows = torch.arange(b)
-    marker = torch.tensor(
-        [2 * n_keys + DOMAIN_INDEX[name] for name in domain_names], dtype=torch.long
-    )
     query_token = keys[rows, query_slot]
-    answer = torch.empty(b, dtype=torch.long)
-    for i, name in enumerate(domain_names):
-        if name == "recall":
-            answer[i] = values[rows[i], query_slot[i]]
-        elif name == "first":
-            answer[i] = values[i, 0]
-        else:  # repeat
-            answer[i] = query_token[i]
+    answer = torch.where(
+        domain_id == DOMAIN_INDEX["repeat"], query_token,
+        torch.where(domain_id == DOMAIN_INDEX["first"], values[:, 0], values[rows, query_slot]),
+    )
 
     pair_tokens = torch.stack((keys, values), dim=-1).reshape(b, 2 * n_pairs)
     x = torch.cat((pair_tokens, marker.unsqueeze(1), query_token.unsqueeze(1)), dim=1).long()
