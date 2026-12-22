@@ -78,7 +78,7 @@ def state_dict_digest(module: torch.nn.Module) -> str:
         t = value.detach().to("cpu").contiguous()
         h.update(str(tuple(t.shape)).encode("utf-8"))
         h.update(str(t.dtype).encode("utf-8"))
-        h.update(t.numpy().tobytes())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 
@@ -110,6 +110,14 @@ def save_checkpoint(
     """Atomically write a complete checkpoint directory and return its meta dict."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise FileExistsError(f"refusing to replace a non-checkpoint path: {path}")
+    if path.exists():
+        entries = {p.name for p in path.iterdir()}
+        if entries and entries != {META_FILE, WEIGHTS_FILE, TRAIN_STATE_FILE}:
+            raise FileExistsError(f"directory contains unrelated files: {path}")
+        if entries:
+            verify_checkpoint(path)
     tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     tmp.mkdir(parents=True)
     try:
@@ -294,7 +302,8 @@ def check_resume_compatibility(meta: dict, cfg: Config) -> None:
     if saved_moe is not None and saved_moe != cfg.to_dict().get("moe"):
         problems.append("moe config differs")
     saved_train = saved.get("train", {})
-    for key in ("mode", "seed", "batch_size", "seq_len"):
+    for key in ("mode", "seed", "batch_size", "seq_len", "steps", "warmup_steps",
+                "min_lr_ratio", "lr", "weight_decay", "grad_clip"):
         if saved_train.get(key) != cfg.to_dict()["train"].get(key):
             problems.append(f"train.{key} differs ({saved_train.get(key)!r} vs {cfg.to_dict()['train'].get(key)!r})")
     if problems:
