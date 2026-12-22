@@ -12,6 +12,28 @@ Its long-term goal is to create a locally running model that can improve through
 
 ---
 
+## Run a local experiment
+
+Use Python 3.11+ and a fresh output directory. These checks run on CPU with
+the bundled files, without a dataset download.
+
+```bash
+python -m pip install -e .
+python -m unittest discover -s tests
+python -m neurogenesis text docs/phase1_report.md docs/phase2_report.md --steps 4 --out results/local-demo
+python -m neurogenesis eval --checkpoint results/local-demo/last --files docs/phase1_report.md docs/phase2_report.md
+```
+
+Read the [Phase 6 experiment](docs/phase6_report.md) and the
+[follow-up experiments and review](docs/phase6_followup.md) for held-out
+results, restart instructions, limits and the corrected bits-per-byte metric.
+Use checkpoints from trusted local runs only. The training state uses Python
+deserialization. A checksum detects file changes but does not establish trust.
+
+**Measurement note.** Earlier TinyStories reports used token IDs to index a
+position-aligned byte stream. Re-evaluate saved checkpoints before using their
+absolute BPB figures. Synthetic accuracy does not use this denominator.
+
 ## Core Concept
 
 Neurogenesis is inspired by biological learning, particularly the interaction between the hippocampus and the cerebral cortex.
@@ -158,6 +180,11 @@ Learning signals should be independently verified whenever possible to prevent r
 - [x] Evaluate specialization and cooperation.
 
 ### Phase 6, Long-Term Self-Improvement
+
+The [controlled pilot](docs/phase6_followup.md) covers automatic scheduling,
+30-cycle retention, a trainable router and bounded growth. The broader
+research questions below remain open.
+
 - [ ] Investigate autonomous learning cycles.
 - [ ] Evaluate long-term knowledge retention.
 - [ ] Investigate hippocampal self-improvement.
