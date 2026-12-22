@@ -119,24 +119,32 @@ class _BaseRouter(nn.Module):
         # One learned key + bias per expert (associative expert memory).
         self.expert_keys = nn.ParameterDict()
         self.expert_bias = nn.ParameterDict()
+        self.replay_heads: set[str] = set()
         self.last_logits: torch.Tensor | None = None
         self.last_query: torch.Tensor | None = None
 
-    def add_expert(self, expert_id: str) -> None:
+    def add_expert(self, expert_id: str, *, replay_head: bool = True) -> None:
         if expert_id in self.expert_keys:
             raise ValueError(f"router already has expert {expert_id!r}")
         ref = self.context_mixer.q.weight
         self.expert_keys[expert_id] = nn.Parameter((torch.randn(self.d_h) * 0.02).to(ref))
-        self.expert_bias[expert_id] = nn.Parameter(ref.new_zeros(()))
+        # Keep historical controls reproducible. Incremental heads start closed.
+        self.expert_bias[expert_id] = nn.Parameter(ref.new_full((), -8.0 if replay_head else 0.0))
+        if replay_head:
+            self.replay_heads.add(expert_id)
 
     def remove_expert(self, expert_id: str) -> None:
         if expert_id not in self.expert_keys:
             raise KeyError(f"router has no expert {expert_id!r}")
         del self.expert_keys[expert_id]
         del self.expert_bias[expert_id]
+        self.replay_heads.discard(expert_id)
 
     def _project(self, h: torch.Tensor, taps: dict[int, torch.Tensor]) -> torch.Tensor:
         raise NotImplementedError
+
+    def replay_features(self, taps: dict[int, torch.Tensor]) -> torch.Tensor:
+        raise ValueError("incremental gates require the hippocampal router")
 
     def route(
         self, h: torch.Tensor, taps: dict[int, torch.Tensor], expert_order: list[str]
@@ -146,9 +154,11 @@ class _BaseRouter(nn.Module):
         query = self.context_mixer(self._project(h, taps))
         # Compute each expert's logit independently so that adding or removing an
         # expert cannot perturb another expert's gate through matmul reduction order.
+        prefix = self.replay_features(taps) if self.replay_heads else None
         logits = torch.stack(
             [
-                torch.einsum("btd,d->bt", query, self.expert_keys[eid]) * self.scale
+                torch.einsum("btd,d->bt", prefix if eid in self.replay_heads else query,
+                             self.expert_keys[eid]) * self.scale
                 + self.expert_bias[eid]
                 for eid in expert_order
             ],
@@ -195,6 +205,12 @@ class HippocampalRouter(_BaseRouter):
         query = self.hippocampus.query_net(fused)
         read, _ = self.hippocampus.retrieve(query)
         return read
+
+    def replay_features(self, taps: dict[int, torch.Tensor]) -> torch.Tensor:
+        # A causal linear readout of the frozen hippocampal tap representation.
+        # No task IDs, token offsets or future tokens enter this computation.
+        fused, _ = self.hippocampus.fuse_taps(taps)
+        return F.layer_norm(fused, (self.d_h,)).cumsum(dim=1)
 
     def relationship_summary(self) -> dict | None:
         w = self.last_relationship_weights
@@ -266,7 +282,9 @@ class MoELayer(nn.Module):
             if candidate not in self.experts:
                 return candidate
 
-    def add_expert(self, kind: str, expert_id: str | None = None) -> str:
+    def add_expert(self, kind: str, expert_id: str | None = None, *, replay_head=False) -> str:
+        if replay_head and not isinstance(self.router, HippocampalRouter):
+            raise ValueError("incremental gates require the hippocampal router")
         if kind not in STRUCTURAL_MODULE_TYPES:
             raise ValueError(f"unknown expert kind {kind!r}")
         if expert_id is None:
@@ -284,7 +302,7 @@ class MoELayer(nn.Module):
         self.experts[eid] = module
         self.expert_kinds[eid] = kind
         self._order.append(eid)
-        self.router.add_expert(eid)
+        self.router.add_expert(eid, replay_head=replay_head)
         return eid
 
     def remove_expert(self, expert_id: str) -> nn.Module:
@@ -334,7 +352,15 @@ class MoELayer(nn.Module):
             delta = transformed - h
             out = out + gates[..., index].unsqueeze(-1) * delta
         self.last_gates = gates.detach()
-        n_experts = len(order)
+        if self.router.replay_heads:
+            # Replay heads learn binary membership, never a uniform traffic quota.
+            keep = [i for i, eid in enumerate(order) if eid not in self.router.replay_heads]
+            if not keep:
+                return out, gates, gates.new_zeros(())
+            balanced = gates[..., keep]
+        else:
+            balanced = gates
+        n_experts = balanced.size(-1)
         # Auxiliary router regularizers (used only while training a router; they do
         # not change the model's forward output or expert-insertion identity):
         #  - gate-mass penalty: each token's independent gates should allocate total
@@ -342,9 +368,9 @@ class MoELayer(nn.Module):
         #  - load-balance penalty: across the batch, the average gate per expert should
         #    be uniform (Switch-style), so router training does not collapse every
         #    token onto a single expert in a local minimum.
-        gate_mass = gates.sum(dim=-1)
+        gate_mass = balanced.sum(dim=-1)
         mass_penalty = (gate_mass - 1.0).pow(2).mean()
-        mean_gates = gates.mean(dim=(0, 1))
+        mean_gates = balanced.mean(dim=(0, 1))
         balance_penalty = n_experts * mean_gates.pow(2).sum() - 1.0
         aux = mass_penalty + balance_penalty.clamp_min(0.0)
         return out, gates, aux
@@ -379,7 +405,8 @@ class MoELM(nn.Module):
                 lid: {
                     "depth": int(layer.depth),
                     "experts": [
-                        {"id": eid, "kind": layer.expert_kinds[eid]}
+                        {"id": eid, "kind": layer.expert_kinds[eid],
+                         **({"replay_head": True} if eid in layer.router.replay_heads else {})}
                         for eid in layer.expert_order
                     ],
                 }
@@ -420,18 +447,20 @@ class MoELM(nn.Module):
                 if eid in seen_expert_ids:
                     raise ValueError(f"duplicate expert id {eid!r} in architecture")
                 seen_expert_ids.add(eid)
-                model.moe[lid].add_expert(str(item["kind"]), expert_id=eid)
+                model.moe[lid].add_expert(str(item["kind"]), expert_id=eid,
+                                          replay_head=item.get("replay_head", False))
         return model
 
     # -- expert edits -------------------------------------------------------
-    def add_expert(self, layer_id: str, kind: str, expert_id: str | None = None) -> str:
+    def add_expert(self, layer_id: str, kind: str, expert_id: str | None = None,
+                   *, replay_head: bool = False) -> str:
         if layer_id not in self.moe:
             raise KeyError(f"unknown MoE layer {layer_id!r}; have {sorted(self.moe.keys())}")
         if kind not in self.moe_config.allowed_kinds:
             raise ValueError(
                 f"expert kind {kind!r} not in allowed_kinds {self.moe_config.allowed_kinds}"
             )
-        return self.moe[layer_id].add_expert(kind, expert_id=expert_id)
+        return self.moe[layer_id].add_expert(kind, expert_id=expert_id, replay_head=replay_head)
 
     def remove_expert(self, layer_id: str, expert_id: str) -> nn.Module:
         if layer_id not in self.moe:
