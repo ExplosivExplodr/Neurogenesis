@@ -11,8 +11,10 @@ import torch
 from .config import Config
 from .data.episodic import episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
+from .data.multidomain import multidomain_train_batch
+from .data.sessions import make_sessions, sample_session_batch
 from .data.synthetic import synthetic_train_batch
-from .model import FastWeightLM, HippocampalLM, PlasticLM
+from .model import ExpandableLM, FastWeightLM, HippocampalLM, MoELM, PlasticLM
 from .seeding import configure_determinism, resolve_device, set_seed
 from .train import build_model, episodic_step_loss, parameter_report, step_loss
 
@@ -38,9 +40,23 @@ def probe(
     dev = resolve_device(device or cfg.train.device)
     configure_determinism(cfg.train.deterministic, dev)
     set_seed(cfg.train.seed)
-    model = build_model(cfg, dev)
+    if cfg.data.source == "local_bytes":
+        raise ValueError("use the text command to run the local byte experiment")
+    if iters <= 0 or warmup < 0:
+        raise ValueError("iters must be positive and warmup nonnegative")
+    if cfg.moe.enabled:
+        model = MoELM(cfg.model, cfg.moe).to(dev)
+    elif cfg.structural.enabled:
+        model = ExpandableLM(cfg.model, cfg.structural).to(dev)
+    else:
+        model = build_model(cfg, dev)
+    if cfg.train.mode != "full":
+        model.freeze_cortex()
     model.train()
     params = parameter_report(model)
+    if isinstance(model, MoELM):
+        params.update(model.parameter_report())
+    sessions = make_sessions(cfg.data) if cfg.data.source == "sessions" else None
 
     data = None
     if cfg.data.source == "tinystories":
@@ -56,6 +72,11 @@ def probe(
             return episodic_step_loss(model, cfg.data, batch, dev), tokens
         if cfg.data.source == "tinystories":
             x, y = sample_lm_batch(data.train_tokens, cfg.train.batch_size, cfg.train.seq_len, cfg.train.seed, i)
+        elif cfg.data.source == "multidomain":
+            x, y, _ = multidomain_train_batch(cfg.data, cfg.train.batch_size, cfg.train.seed, i)
+        elif sessions is not None:
+            generator = torch.Generator().manual_seed(cfg.train.seed + i)
+            x, y = sample_session_batch(sessions, cfg.train.batch_size, generator)
         else:
             x, y = synthetic_train_batch(cfg.data, cfg.train.batch_size, cfg.train.seed, i)
         x, y = x.to(dev), y.to(dev)
@@ -81,7 +102,9 @@ def probe(
     result = {
         "device": dev.type,
         "kind": (
-            "hippocampal"
+            "moe" if isinstance(model, MoELM)
+            else "expanded" if isinstance(model, ExpandableLM)
+            else "hippocampal"
             if isinstance(model, HippocampalLM)
             else "fast_weight"
             if isinstance(model, FastWeightLM)
@@ -89,7 +112,8 @@ def probe(
             if isinstance(model, PlasticLM)
             else "baseline"
         ),
-        "trainable": "memory" if cfg.train.mode == "memory" else "all",
+        "trainable": "all" if cfg.train.mode == "full" else cfg.train.mode,
+        "source": cfg.data.source,
         "params": params,
         "batch_size": cfg.train.batch_size,
         "seq_len": cfg.train.seq_len,
