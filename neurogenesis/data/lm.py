@@ -98,7 +98,10 @@ def load_prepared(
 
 
 def _sample_starts(n_tokens: int, seq_len: int, count: int, generator: torch.Generator) -> list[int]:
-    span = n_tokens - seq_len - 1
+    if seq_len <= 0 or count <= 0:
+        raise ValueError("seq_len and count must be positive")
+    # randint excludes its upper bound. The final legal start is n - seq_len - 1.
+    span = n_tokens - seq_len
     if span <= 0:
         raise ValueError(f"token stream too short ({n_tokens}) for seq_len={seq_len}")
     starts = torch.randint(0, span, (count,), generator=generator)
@@ -126,8 +129,10 @@ def sample_lm_batch(
 
 def evalbatch_starts(n_tokens: int, seq_len: int, n_windows: int) -> list[int]:
     """Fixed, non-overlapping validation windows starting at the beginning of the stream."""
+    if seq_len <= 0 or n_windows <= 0:
+        raise ValueError("seq_len and n_windows must be positive")
     span = n_tokens - seq_len - 1
-    if span <= 0:
+    if span < 0:
         raise ValueError(f"token stream too short ({n_tokens}) for seq_len={seq_len}")
     starts = []
     for i in range(n_windows):
