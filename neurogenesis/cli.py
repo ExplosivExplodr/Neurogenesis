@@ -1,4 +1,4 @@
-"""Command-line interface: python -m neurogenesis <prepare|train|eval|probe>."""
+"""Train, probe, evaluate and inspect local Neurogenesis models."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .checkpoint import load_checkpoint, read_meta, verify_checkpoint
+from .checkpoint import read_meta, verify_checkpoint
 from .config import Config, apply_overrides, load_config
 
 
@@ -21,7 +21,7 @@ def cmd_prepare(args) -> int:
 
     cfg = _load(args)
     if cfg.data.source != "tinystories":
-        print("data.source is 'synthetic'; nothing to prepare.")
+        print(f"data.source is {cfg.data.source!r}; nothing to prepare.")
         return 0
     meta = prepare_tinystories(cfg, root=args.root, force=args.force, log=print)
     print(json.dumps({k: meta[k] for k in ("fingerprint", "revision", "config", "tokenizer")}, indent=2))
@@ -50,36 +50,64 @@ def cmd_eval(args) -> int:
 
     from .data.lm import load_prepared
     from .data.sessions import make_sessions
-    from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
+    from .eval import evaluate_episodic, evaluate_language_model, evaluate_multidomain, evaluate_synthetic
     from .learning_eval import evaluate_sessions
     from .seeding import resolve_device, set_seed
     from .train import build_model
 
-    cfg = _load(args)
+    if args.config:
+        cfg = _load(args)
+    else:
+        saved = Config.from_dict(read_meta(args.checkpoint)["config"]).validate()
+        cfg = apply_overrides(saved, args.set)
     device = resolve_device(cfg.train.device)
     set_seed(cfg.train.seed)
-    model = build_model(cfg, device)
-    meta, _ = load_into_model_simple(args.checkpoint, model)
+    kind = read_meta(args.checkpoint)["kind"]
+    if kind == "moe":
+        from .moe import load_moe_checkpoint
+        model, meta = load_moe_checkpoint(args.checkpoint)
+    elif kind == "expanded":
+        from .structural import load_expanded_checkpoint
+        model, meta = load_expanded_checkpoint(args.checkpoint)
+    else:
+        model = build_model(cfg)
+        meta, _ = load_into_model_simple(args.checkpoint, model)
+    model.to(device)
     cfg_ckpt = Config.from_dict(meta["config"])
     if (
         cfg_ckpt.model != cfg.model
         or cfg_ckpt.memory != cfg.memory
         or cfg_ckpt.hippocampus != cfg.hippocampus
         or cfg_ckpt.fast_weights != cfg.fast_weights
+        or cfg_ckpt.data.source != cfg.data.source
+        or (kind == "moe" and (
+            not cfg.moe.enabled or cfg.moe.depths != cfg_ckpt.moe.depths
+            or cfg.moe.router != cfg_ckpt.moe.router
+            or cfg.moe.router_d_h != cfg_ckpt.moe.router_d_h
+            or cfg.moe.router_n_assoc != cfg_ckpt.moe.router_n_assoc
+        ))
+        or (kind == "expanded" and not cfg.structural.enabled)
     ):
         raise SystemExit(
-            "checkpoint model/memory/hippocampus/fast_weights config does not match the evaluation config"
+            "checkpoint architecture or data source does not match the evaluation config"
         )
 
-    if cfg.data.source == "tinystories":
+    if cfg.data.source == "local_bytes":
+        torch.set_num_threads(1)
+        from .text_stream import text_eval
+        val = text_eval(model, meta, args.files)
+    elif cfg.data.source == "tinystories":
         data = load_prepared(cfg, args.root, verify=True, log=print)
+        if meta.get("data_fingerprint") and data.fingerprint != meta["data_fingerprint"]:
+            raise ValueError("prepared data fingerprint differs from checkpoint")
+        settings = cfg.moe if kind == "moe" else cfg.structural if kind == "expanded" else cfg.train
         val = evaluate_language_model(
             model,
             data.valid_tokens,
             data.valid_token_bytes,
-            seq_len=cfg.train.seq_len,
-            batch_size=cfg.train.batch_size,
-            n_windows=cfg.data.eval_windows,
+            seq_len=settings.seq_len,
+            batch_size=settings.batch_size,
+            n_windows=cfg.data.eval_windows if settings is cfg.train else settings.eval_windows,
             device=device,
         )
     elif cfg.data.source == "synthetic":
@@ -89,6 +117,11 @@ def cmd_eval(args) -> int:
             n_samples=cfg.data.synthetic_eval_samples,
             batch_size=max(cfg.train.batch_size, 256),
             device=device,
+        )
+    elif cfg.data.source == "multidomain":
+        val = evaluate_multidomain(
+            model, cfg.data, n_samples=cfg.data.multidomain_eval_samples,
+            batch_size=max(cfg.train.batch_size, 256), device=device,
         )
     elif cfg.data.source == "episodic":
         val = evaluate_episodic(
@@ -136,12 +169,26 @@ def cmd_probe(args) -> int:
     return 0
 
 
+def cmd_text(args) -> int:
+    import torch
+
+    from .text_stream import run
+
+    torch.set_num_threads(1)
+    result = run(args.files, args.out, seed=args.seed, cycles=args.cycles, steps=args.steps,
+                 capacity=args.capacity, experts=args.experts, router=args.router,
+                 tolerance=args.tolerance, resume=args.resume)
+    print(json.dumps({"mean_bpb": result["mean_bpb"], "forgetting_bpb": result["forgetting_bpb"],
+                      "cycles": len(result["history"]), "checkpoint": str(args.out / "last")}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m neurogenesis", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    def add_common(p: argparse.ArgumentParser, with_root: bool = True) -> None:
-        p.add_argument("--config", required=True, help="path to a YAML config")
+    def add_common(p: argparse.ArgumentParser, with_root: bool = True, required: bool = True) -> None:
+        p.add_argument("--config", required=required, help="path to a YAML config")
         p.add_argument(
             "--set",
             action="append",
@@ -170,9 +217,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_train)
 
-    p = sub.add_parser("eval", help="evaluate a checkpoint")
-    add_common(p)
+    p = sub.add_parser("eval", help="evaluate a trusted checkpoint using its saved config by default")
+    add_common(p, required=False)
     p.add_argument("--checkpoint", required=True)
+    p.add_argument("--files", nargs="+", help="original ordered files for a text checkpoint")
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("inspect", help="print checkpoint metadata (and verify checksums with --verify)")
@@ -187,6 +235,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--iters", type=int, default=8)
     p.set_defaults(func=cmd_probe)
 
+    p = sub.add_parser("text", help="continual next-byte prediction on local UTF-8 files")
+    p.add_argument("files", nargs="+", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--cycles", type=int, help="default: one cycle per file")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--steps", type=int, default=32, help="updates per candidate and anchor")
+    p.add_argument("--capacity", type=int, default=64, help="total replay windows per cycle")
+    p.add_argument("--experts", type=int, default=3, help="maximum number of experts")
+    p.add_argument("--router", choices=("hippocampal", "mlp"), default="hippocampal")
+    p.add_argument("--tolerance", type=float, default=0.02, help="allowed validation BPB increase")
+    p.add_argument("--resume", action="store_true", help="continue a trusted local checkpoint")
+    p.set_defaults(func=cmd_text)
     return parser
 
 
