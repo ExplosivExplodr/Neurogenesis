@@ -128,34 +128,34 @@ Learning signals should be independently verified whenever possible to prevent r
 ## Development Roadmap
 
 ### Phase 1, Initial Architecture
-- [ ] Establish the baseline transformer.
-- [ ] Implement identity-preserving memory layers.
-- [ ] Implement persistent weight storage.
-- [ ] Establish reproducible benchmarks.
+- [x] Establish the baseline transformer.
+- [x] Implement identity-preserving memory layers.
+- [x] Implement persistent weight storage.
+- [x] Establish reproducible benchmarks.
 
 ### Phase 2, Hippocampus
-- [ ] Develop the separate hippocampal network.
-- [ ] Implement associative representations.
-- [ ] Implement experience retrieval.
-- [ ] Establish communication between cortex and hippocampus.
+- [x] Develop the separate hippocampal network.
+- [x] Implement associative representations.
+- [x] Implement experience retrieval.
+- [x] Establish communication between cortex and hippocampus.
 
 ### Phase 3, Continual Learning
-- [ ] Implement fast-weight learning.
-- [ ] Implement slow-weight consolidation.
-- [ ] Investigate catastrophic forgetting prevention.
-- [ ] Implement learning evaluation.
+- [x] Implement fast-weight learning.
+- [x] Implement slow-weight consolidation.
+- [x] Investigate catastrophic forgetting prevention.
+- [x] Implement learning evaluation.
 
 ### Phase 4, Structural Plasticity
-- [ ] Implement expandable transformer layers.
-- [ ] Develop controlled module creation.
-- [ ] Allow the hippocampus to propose structural changes.
-- [ ] Implement architecture rollback and validation.
+- [x] Implement expandable transformer layers.
+- [x] Develop controlled module creation.
+- [x] Allow the hippocampus to propose structural changes.
+- [x] Implement architecture rollback and validation.
 
 ### Phase 5, Dynamic MoE
-- [ ] Implement specialized experts.
-- [ ] Develop hippocampal expert routing.
-- [ ] Investigate dynamically created experts.
-- [ ] Evaluate specialization and cooperation.
+- [x] Implement specialized experts.
+- [x] Develop hippocampal expert routing.
+- [x] Investigate dynamically created experts.
+- [x] Evaluate specialization and cooperation.
 
 ### Phase 6, Long-Term Self-Improvement
 - [ ] Investigate autonomous learning cycles.
