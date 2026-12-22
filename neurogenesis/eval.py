@@ -32,6 +32,10 @@ def evaluate_language_model(
     Leaves the model in eval mode.
     """
     model.eval()
+    if len(token_bytes) != len(tokens) or token_bytes.ndim != 1:
+        raise ValueError("expected a byte length for each position in the token stream")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     starts = evalbatch_starts(len(tokens), seq_len, n_windows)
     total_nats = 0.0
     total_tokens = 0
@@ -49,11 +53,16 @@ def evaluate_language_model(
         )
         total_nats += float(nats.item())
         total_tokens += int(yt.numel())
-        total_bytes += int(np.asarray(token_bytes[y], dtype=np.int64).sum())
+        # prepare_tinystories has already indexed the vocabulary length table by
+        # token ID. The on-disk stream is position-aligned, just like tokens.
+        for start in chunk:
+            lengths = token_bytes[start + 1 : start + seq_len + 1]
+            total_bytes += int(lengths.sum(dtype=np.int64))
     if total_bytes <= 0 or total_tokens <= 0:
         raise ValueError("evaluation produced no tokens or bytes")
     return {
         "loss": total_nats / total_tokens,
+        "byte_accounting": "target_positions_v2",
         "bpb": total_nats / math.log(2) / total_bytes,
         "nats": total_nats,
         "tokens": total_tokens,
@@ -79,6 +88,8 @@ def evaluate_synthetic(
     scored on the identical set of examples. Leaves the model in eval mode.
     """
     model.eval()
+    if n_samples <= 0 or batch_size <= 0:
+        raise ValueError("n_samples and batch_size must be positive")
     spec = synthetic_spec(data_cfg)
     gen = torch.Generator()
     gen.manual_seed(int(seed))
@@ -124,6 +135,8 @@ def evaluate_multidomain(
     model.eval()
     spec = multidomain_spec(data_cfg)
     requested = list(domains) if domains is not None else list(spec["domains"])
+    if n_samples <= 0 or batch_size <= 0 or not requested or len(requested) != len(set(requested)):
+        raise ValueError("use positive sample and batch sizes and distinct, nonempty domains")
     per_domain: dict[str, dict] = {}
     total_correct = 0
     total = 0
@@ -191,6 +204,8 @@ def evaluate_episodic(
     from .data.episodic import sample_episodic_streams
     from .model import HippocampalLM
 
+    if n_streams <= 0 or batch_size <= 0:
+        raise ValueError("n_streams and batch_size must be positive")
     if memory_control not in ("none", "shuffle"):
         raise ValueError(f"unknown memory_control: {memory_control!r}")
     if memory_control == "shuffle" and int(n_pairs) < 2:
