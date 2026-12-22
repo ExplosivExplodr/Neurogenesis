@@ -131,6 +131,8 @@ class ExpandableLM(nn.Module):
             raise ValueError("architecture must contain 'stack' and 'extras'")
         stack = list(arch["stack"])
         extras = dict(arch["extras"])
+        if any(not isinstance(t, str) or not t.startswith(("base:", "extra:")) for t in stack):
+            raise ValueError("architecture stack contains an unknown module reference")
         base_tokens = [t for t in stack if t.startswith("base:")]
         expected_base = [f"base:{i}" for i in range(self.model_config.n_layers)]
         if base_tokens != expected_base:
@@ -186,6 +188,8 @@ class ExpandableLM(nn.Module):
             if base_token not in self.stack:
                 raise ValueError(f"unknown base depth {after_base_depth} for stack {self.stack}")
             index = self.stack.index(base_token) + 1
+        module.to(self.cortex.tok_emb.weight)
+        module.train(self.training)
         self.extra[module_id] = module
         self._kinds[module_id] = kind
         self.stack.insert(index, f"extra:{module_id}")
