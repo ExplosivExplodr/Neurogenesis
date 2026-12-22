@@ -198,3 +198,6 @@ A model that becomes different because of what it has learned.
 A model that can gradually learn and develop, to what you give to it no matter the input.
 
 **Neurogenesis: Learning should change the architecture, not just the output.**
+
+Disclaimer:
+ *large language model assistance was used when evaluating phases*

@@ -1,0 +1,62 @@
+# Phase 3 continual-learning benchmark: sequential paired-associate sessions.
+# Sessions use disjoint key sets and fixed associations sampled from continual_seed.
+# Consolidation method / protection is selected in the `continual` section (or via
+# --set continual.method=ewc etc. when driven by scripts/run_phase3.py).
+model:
+  vocab_size: 41          # continual_keys (24) + continual_values (16) + 1 query marker
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  d_ff: 128
+  max_seq_len: 8
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+fast_weights:
+  enabled: false
+
+data:
+  source: sessions
+  continual_keys: 24
+  continual_values: 16
+  continual_sessions: 3
+  continual_pairs: 8
+  continual_seed: 1234
+
+train:
+  mode: full
+  steps: 1
+  batch_size: 32
+  seq_len: 2
+  lr: 0.003
+  warmup_steps: 0
+  min_lr_ratio: 0.05
+  weight_decay: 0.0
+  grad_clip: 1.0
+  eval_every: 1
+  log_every: 1
+  save_every: 1
+  seed: 0
+  device: cpu
+  deterministic: true
+
+continual:
+  method: plain
+  steps_per_session: 400
+  batch_size: 32
+  lr: 0.003
+  warmup_steps: 20
+  min_lr_ratio: 0.05
+  weight_decay: 0.0
+  grad_clip: 1.0
+  ewc_lambda: 10.0
+  l2sp_lambda: 0.1
+  fisher_decay: 0.5
+  verify_signals: true

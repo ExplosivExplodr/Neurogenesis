@@ -22,9 +22,16 @@ from .checkpoint import (
 from .config import Config
 from .data.episodic import episodic_spec, episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
+from .data.multidomain import multidomain_spec, multidomain_train_batch
+from .data.sessions import sessions_fingerprint
 from .data.synthetic import synthetic_spec, synthetic_train_batch
-from .eval import evaluate_episodic, evaluate_language_model, evaluate_synthetic
-from .model import HippocampalLM, PlasticLM, TransformerLM
+from .eval import (
+    evaluate_episodic,
+    evaluate_language_model,
+    evaluate_multidomain,
+    evaluate_synthetic,
+)
+from .model import FastWeightLM, HippocampalLM, PlasticLM, TransformerLM
 from .seeding import configure_determinism, resolve_device, set_seed
 
 
@@ -33,6 +40,8 @@ def build_model(cfg: Config, device: torch.device | None = None) -> torch.nn.Mod
         model: torch.nn.Module = HippocampalLM(cfg.model, cfg.hippocampus)
     elif cfg.memory.enabled:
         model = PlasticLM(cfg.model, cfg.memory)
+    elif cfg.fast_weights.enabled:
+        model = FastWeightLM(cfg.model, cfg.fast_weights)
     else:
         model = TransformerLM(cfg.model)
     if device is not None:
@@ -45,6 +54,7 @@ def parameter_report(model: torch.nn.Module) -> dict:
     trainable = 0
     memory = 0
     hippocampus = 0
+    fast = 0
     for name, p in model.named_parameters():
         n = p.numel()
         total += n
@@ -54,12 +64,15 @@ def parameter_report(model: torch.nn.Module) -> dict:
             memory += n
         if name.startswith("hippocampus."):
             hippocampus += n
+        if name.startswith("fast."):
+            fast += n
     return {
         "total": total,
         "trainable": trainable,
-        "cortex": total - memory - hippocampus,
+        "cortex": total - memory - hippocampus - fast,
         "memory": memory,
         "hippocampus": hippocampus,
+        "fast_weights": fast,
     }
 
 
@@ -126,6 +139,10 @@ def data_fingerprint_for(cfg: Config, data=None) -> str:
                 "episodic_eval_streams": int(cfg.data.episodic_eval_streams),
             }
         )
+    elif cfg.data.source == "sessions":
+        return sessions_fingerprint(cfg.data)
+    elif cfg.data.source == "multidomain":
+        spec = multidomain_spec(cfg.data)
     else:
         spec = synthetic_spec(cfg.data)
     blob = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -167,9 +184,19 @@ def train(
     behaves exactly like an uninterrupted run.
     """
     cfg = cfg.validate()
+    if cfg.data.source == "sessions":
+        raise ValueError(
+            "data.source='sessions' is the Phase 3 continual-learning task; run it with "
+            "neurogenesis.consolidation.consolidate_sessions / ContinualTrainer (or scripts/run_phase3.py)"
+        )
+    if cfg.moe.enabled:
+        raise ValueError(
+            "moe.enabled models are managed through neurogenesis.moe.MoEManager / MoELM, "
+            "not the baseline train() loop"
+        )
     if init_from is not None and resume is not None:
         raise ValueError("pass either init_from (fresh run from an anchor) or resume, not both")
-    if cfg.train.mode in ("memory", "hippocampus") and init_from is None and resume is None:
+    if cfg.train.mode in ("memory", "hippocampus", "fast") and init_from is None and resume is None:
         raise ValueError(
             f"train.mode={cfg.train.mode!r} requires --init-from <baseline checkpoint>"
         )
@@ -203,6 +230,8 @@ def train(
         kind = "hippocampal"
     elif cfg.memory.enabled:
         kind = "plastic"
+    elif cfg.fast_weights.enabled:
+        kind = "fast_weight"
     else:
         kind = "baseline"
     trainable_scope = "all"
@@ -210,6 +239,8 @@ def train(
         trainable_scope = "memory"
     elif train_cfg.mode == "hippocampus":
         trainable_scope = "hippocampus"
+    elif train_cfg.mode == "fast":
+        trainable_scope = "fast"
 
     start_step = 0
     tokens_seen = 0
@@ -231,7 +262,7 @@ def train(
             model.load_state_dict(anchor["state_dict"], strict=True)
         log(f"[train] initialised from anchor {init_from} (step {anchor['meta']['step']})")
 
-    if train_cfg.mode in ("memory", "hippocampus"):
+    if train_cfg.mode in ("memory", "hippocampus", "fast"):
         model.freeze_cortex()
         cortex_digest_before = state_dict_digest(model.cortex)
 
@@ -263,7 +294,7 @@ def train(
                 f"resume data fingerprint {str(meta.get('data_fingerprint'))[:12]} does not match "
                 f"current prepared data {data_fingerprint[:12]}"
             )
-        if train_cfg.mode in ("memory", "hippocampus"):
+        if train_cfg.mode in ("memory", "hippocampus", "fast"):
             model.freeze_cortex()
         start_step = int(meta["step"])
         tokens_seen = int(meta["tokens_seen"])
@@ -298,7 +329,7 @@ def train(
     last_eval: dict | None = None
     running_loss = 0.0
     running_count = 0
-    if resumed_from is not None and train_cfg.mode in ("memory", "hippocampus"):
+    if resumed_from is not None and train_cfg.mode in ("memory", "hippocampus", "fast"):
         if resume_extra.get("cortex_digest_before") and cortex_digest_before is None:
             cortex_digest_before = str(resume_extra["cortex_digest_before"])
     if resumed_from is not None:
@@ -331,6 +362,12 @@ def train(
                 )
                 x, y = x.to(device), y.to(device)
                 batch_tokens = int(y.numel())
+            elif cfg.data.source == "multidomain":
+                x, y, _ = multidomain_train_batch(
+                    cfg.data, train_cfg.batch_size, train_cfg.seed, step
+                )
+                x, y = x.to(device), y.to(device)
+                batch_tokens = int(x.numel())
             else:
                 x, y = synthetic_train_batch(cfg.data, train_cfg.batch_size, train_cfg.seed, step)
                 x, y = x.to(device), y.to(device)
@@ -396,6 +433,18 @@ def train(
                 if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
                     best["best_accuracy"] = val["accuracy"]
                     best["best_step"] = completed
+            elif cfg.data.source == "multidomain":
+                val = evaluate_multidomain(
+                    model,
+                    cfg.data,
+                    n_samples=cfg.data.multidomain_eval_samples,
+                    batch_size=max(train_cfg.batch_size, 256),
+                    device=device,
+                )
+                record["multidomain_eval"] = val
+                if "best_accuracy" not in best or val["accuracy"] > best["best_accuracy"]:
+                    best["best_accuracy"] = val["accuracy"]
+                    best["best_step"] = completed
             else:
                 val = evaluate_episodic(
                     model,
@@ -413,8 +462,18 @@ def train(
                 record["gates"] = model.gate_values()
             elif isinstance(model, HippocampalLM):
                 record["hippocampus"] = model.hippocampus_stats()
+            elif isinstance(model, FastWeightLM):
+                record["fast_weights"] = model.gate_values()
             last_eval = {"step": completed, "train_loss": record["train_loss"]}
-            for key in ("val", "synthetic_eval", "episodic_eval", "gates", "hippocampus"):
+            for key in (
+                "val",
+                "synthetic_eval",
+                "multidomain_eval",
+                "episodic_eval",
+                "gates",
+                "hippocampus",
+                "fast_weights",
+            ):
                 if key in record:
                     last_eval[key] = record[key]
             model.train()
@@ -427,6 +486,16 @@ def train(
             elif "synthetic_eval" in record:
                 log(
                     f"[eval] step {completed}: synth_acc={val['accuracy']:.4f} synth_loss={val['loss']:.4f} "
+                    f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
+                    f"({record['tokens_per_s']:.0f} tok/s)"
+                )
+            elif "multidomain_eval" in record:
+                per = " ".join(
+                    f"{k}={v['accuracy']:.3f}" for k, v in val["per_domain"].items()
+                )
+                log(
+                    f"[eval] step {completed}: multidomain_acc={val['accuracy']:.4f} "
+                    f"multidomain_loss={val['loss']:.4f} [{per}] "
                     f"train_loss={record['train_loss']:.4f} lr={lr:.2e} "
                     f"({record['tokens_per_s']:.0f} tok/s)"
                 )
@@ -503,6 +572,7 @@ def train(
         "init_from": str(init_from) if init_from is not None else None,
         "final_gates": model.gate_values() if isinstance(model, PlasticLM) else None,
         "hippocampus_stats": model.hippocampus_stats() if isinstance(model, HippocampalLM) else None,
+        "fast_weight_stats": model.gate_values() if isinstance(model, FastWeightLM) else None,
     }
     with open(run_dir / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)

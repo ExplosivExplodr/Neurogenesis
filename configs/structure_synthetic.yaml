@@ -1,0 +1,68 @@
+# Phase 4 structural plasticity on the synthetic associative-recall task (cheap growth checks).
+model:
+  vocab_size: 18
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  d_ff: 128
+  max_seq_len: 32
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+fast_weights:
+  enabled: false
+
+structural:
+  enabled: true
+  allowed_types: [transformer_layer, adapter, memory_layer]
+  candidate_depths: [-1, 0, 1]
+  adapter_hidden: 64
+  memory_n_slots: 32
+  memory_d_mem: 32
+  max_new_params: 50000
+  max_extra_modules: 2
+  max_layer_increase: 1
+  train_steps: 1500
+  batch_size: 64
+  seq_len: 8
+  lr: 0.003
+  warmup_steps: 75
+  min_lr_ratio: 0.1
+  weight_decay: 0.05
+  grad_clip: 1.0
+  min_relative_improvement: 0.001
+  eval_windows: 64
+  seed: 0
+  max_rounds: 2
+  probe_batch_size: 16
+  probe_seq_len: 8
+
+data:
+  source: synthetic
+  synthetic_keys: 8
+  synthetic_pairs: 3
+  synthetic_eval_samples: 1024
+
+train:
+  mode: full
+  steps: 1500
+  batch_size: 64
+  seq_len: 8
+  lr: 0.003
+  warmup_steps: 75
+  min_lr_ratio: 0.03
+  weight_decay: 0.05
+  grad_clip: 1.0
+  eval_every: 500
+  log_every: 500
+  save_every: 1000
+  seed: 0
+  device: cpu
+  deterministic: true

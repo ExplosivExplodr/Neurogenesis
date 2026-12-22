@@ -1,0 +1,52 @@
+# Phase 5 multi-domain synthetic baseline anchor (plain transformer, CPU reference).
+# Trained briefly on the `recall` rule only, so the frozen cortex is a partial
+# starting point for the multi-domain specialization/cooperation experiments.
+model:
+  vocab_size: 20          # 2 * multidomain_keys + 4
+  d_model: 64
+  n_layers: 2
+  n_heads: 4
+  d_ff: 128
+  max_seq_len: 32
+  rope_theta: 10000.0
+  dropout: 0.0
+  tie_weights: true
+
+memory:
+  enabled: false
+
+hippocampus:
+  enabled: false
+
+fast_weights:
+  enabled: false
+
+structural:
+  enabled: false
+
+moe:
+  enabled: false
+
+data:
+  source: multidomain
+  multidomain_keys: 8
+  multidomain_pairs: 3
+  multidomain_domains: [recall]
+  multidomain_eval_samples: 512
+
+train:
+  mode: full
+  steps: 400
+  batch_size: 64
+  seq_len: 8
+  lr: 0.003
+  warmup_steps: 40
+  min_lr_ratio: 0.1
+  weight_decay: 0.05
+  grad_clip: 1.0
+  eval_every: 100
+  log_every: 100
+  save_every: 200
+  seed: 0
+  device: cpu
+  deterministic: true

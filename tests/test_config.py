@@ -8,18 +8,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class TestConfig(unittest.TestCase):
     def test_all_shipped_configs_load_and_validate(self):
-        for name in (
-            "tiny.yaml",
-            "tiny_memory.yaml",
-            "synthetic_baseline.yaml",
-            "synthetic_memory.yaml",
-            "small.yaml",
-            "episodic_baseline.yaml",
-            "episodic_hippocampus.yaml",
-            "tiny_hippocampus.yaml",
-        ):
-            cfg = load_config(ROOT / "configs" / name)
-            self.assertIsInstance(cfg, Config)
+        paths = sorted((ROOT / "configs").glob("*.yaml"))
+        self.assertTrue(paths, "No YAML configs found in configs/")
+
+        for path in paths:
+            with self.subTest(config=path.name):
+                self.assertIsInstance(load_config(path), Config)
 
     def test_unknown_key_is_rejected(self):
         with self.assertRaises(ValueError) as ctx:

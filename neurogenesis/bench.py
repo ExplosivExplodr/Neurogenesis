@@ -12,7 +12,7 @@ from .config import Config
 from .data.episodic import episodic_train_batch
 from .data.lm import load_prepared, sample_lm_batch
 from .data.synthetic import synthetic_train_batch
-from .model import HippocampalLM, PlasticLM
+from .model import FastWeightLM, HippocampalLM, PlasticLM
 from .seeding import configure_determinism, resolve_device, set_seed
 from .train import build_model, episodic_step_loss, parameter_report, step_loss
 
@@ -80,7 +80,15 @@ def probe(
     median = statistics.median(times)
     result = {
         "device": dev.type,
-        "kind": "hippocampal" if isinstance(model, HippocampalLM) else ("plastic" if isinstance(model, PlasticLM) else "baseline"),
+        "kind": (
+            "hippocampal"
+            if isinstance(model, HippocampalLM)
+            else "fast_weight"
+            if isinstance(model, FastWeightLM)
+            else "plastic"
+            if isinstance(model, PlasticLM)
+            else "baseline"
+        ),
         "trainable": "memory" if cfg.train.mode == "memory" else "all",
         "params": params,
         "batch_size": cfg.train.batch_size,
