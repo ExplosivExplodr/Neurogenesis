@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from .checkpoint import load_checkpoint, save_checkpoint, state_dict_digest
 from .config import Config, StructuralConfig
 from .data.lm import load_prepared, sample_lm_batch
-from .data.multidomain import sample_multidomain_batch, multidomain_train_batch
+from .data.multidomain import DOMAIN_INDEX, sample_multidomain_batch, multidomain_train_batch
 from .data.synthetic import synthetic_train_batch
 from .eval import evaluate_language_model, evaluate_multidomain, evaluate_synthetic
 from .model.moe import MoELM, count_expert_params, make_expert
@@ -157,6 +157,7 @@ def train_expert(
     seed_offset: int = 0,
     domains: list[str] | None = None,
     force_gate: bool = True,
+    early_stop_seed: int | None = None,
 ) -> dict:
     """Train only one expert on the configured task; everything else stays frozen.
 
@@ -181,9 +182,14 @@ def train_expert(
         params.append(p)
     if not params:
         raise RuntimeError("expert has no trainable parameters")
+    stopping = early_stop_seed is not None
+    if stopping and (cfg.data.source != "multidomain" or len(domains or []) != 1):
+        raise ValueError("early stopping requires a single target domain")
+    budget = 300 if stopping else int(mc.train_steps)
+    checks, streak = [], 0
     opt = torch.optim.AdamW(params, lr=mc.lr, betas=(0.9, 0.95), weight_decay=mc.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda s: lr_lambda(s, mc.warmup_steps, mc.train_steps, mc.min_lr_ratio)
+        opt, lambda s: lr_lambda(s, mc.warmup_steps, budget, mc.min_lr_ratio)
     )
     previous_override = None
     if getattr(model, "_routing_override", None) is not None:
@@ -195,7 +201,7 @@ def train_expert(
     model.train()
     losses: list[float] = []
     try:
-        for step in range(int(mc.train_steps)):
+        for step in range(budget):
             x, y = task_batch(cfg, data, int(seed_offset) + step, domains=domains)
             x, y = x.to(device), y.to(device)
             opt.zero_grad(set_to_none=True)
@@ -206,11 +212,23 @@ def train_expert(
                 torch.nn.utils.clip_grad_norm_(params, mc.grad_clip)
             opt.step()
             sched.step()
+            if stopping and (step + 1) % 10 == 0:
+                scores = evaluate_multidomain(
+                    model, cfg.data, n_samples=512, batch_size=128, device=device,
+                    seed=early_stop_seed + len(checks), domains=domains,
+                )
+                accuracy = scores["per_domain"][domains[0]]["accuracy"]
+                checks.append(accuracy)
+                model.train()
+                streak = streak + 1 if accuracy >= 0.99 else 0
+                if streak == 3:
+                    break
     finally:
         model.set_routing_override(previous_override)
         model.eval()
     return {
-        "steps": int(mc.train_steps),
+        "steps": len(losses),
+        **({"checks": checks, "converged": streak == 3} if stopping else {}),
         "loss_first": losses[0] if losses else None,
         "loss_last": losses[-1] if losses else None,
         "trainable_params": int(sum(p.numel() for p in params)),
@@ -220,6 +238,43 @@ def train_expert(
     }
 
 
+def _fit_replay_head(model, cfg, domains, seed_offset, device, head):
+    """Fit one binary key and bias on existing multidomain replay, without a task oracle."""
+    lid, eid, target = head
+    router = model.moe[lid].router
+    if lid != "d-1" or eid not in router.replay_heads or cfg.data.source != "multidomain":
+        raise ValueError("expected an embedding-level multidomain replay head")
+    if target not in (domains or []) or len(set(domains)) < 2:
+        raise ValueError("target and old replay domains required")
+    model.eval()
+    mc = cfg.moe
+    key, bias = router.expert_keys[eid], router.expert_bias[eid]
+    key.requires_grad_(True)
+    bias.requires_grad_(True)
+    with torch.no_grad():
+        batches = [multidomain_train_batch(cfg.data, mc.batch_size, mc.seed, seed_offset + i,
+                                            domains=domains) for i in range(mc.router_steps)]
+        x, _, ids = (torch.cat(parts).to(device) for parts in zip(*batches))
+        positive = ids == DOMAIN_INDEX[target]
+        if not positive.any() or positive.all():
+            raise ValueError("replay must include both positive and negative examples")
+        features = router.replay_features({-1: model.cortex.tok_emb(x)}) * router.scale
+        # Only the answer position needs a positive gate. Protect all old prefixes.
+        pos = features[positive, -1]
+        neg = features[~positive].flatten(0, 1)
+
+    opt = torch.optim.LBFGS([key, bias], max_iter=mc.router_steps, line_search_fn="strong_wolfe")
+    def closure():
+        opt.zero_grad(set_to_none=True)
+        loss = (F.softplus(-(pos @ key + bias)).mean() + F.softplus(neg @ key + bias).mean()) / 2
+        loss.backward()
+        return loss
+
+    first = opt.step(closure)
+    return dict(steps=opt.state[key]["n_iter"], loss_first=first.item(), loss_last=closure().item(),
+                trainable_params=key.numel() + 1)
+
+
 def train_router(
     model: MoELM,
     cfg: Config,
@@ -227,6 +282,7 @@ def train_router(
     device="cpu",
     seed_offset: int = 0,
     domains: list[str] | None = None,
+    replay_head: tuple[str, str, str] | None = None,
 ) -> dict:
     """Train only the router parameters on the configured task; experts/cortex frozen."""
     device = torch.device(device)
@@ -235,6 +291,8 @@ def train_router(
     model.set_routing_override(None)
     for p in model.parameters():
         p.requires_grad_(False)
+    if replay_head is not None:
+        return _fit_replay_head(model, cfg, domains, seed_offset, device, replay_head)
     params: list[torch.nn.Parameter] = []
     for layer in model.moe.values():
         for p in layer.router_parameters():
