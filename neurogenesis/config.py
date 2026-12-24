@@ -401,6 +401,34 @@ class MoEConfig:
 
 
 @dataclass
+class UnifiedConfig:
+    """Configuration for the Phase 6.1 unified plasticity stack.
+
+    When `unified.enabled` is true the mutual-exclusion rules between the
+    individual plastic subsystems are lifted and `UnifiedLM` composes whichever
+    subsystems have their own `enabled` flag set (Phase 1 memory layers,
+    Phase 2 hippocampus, Phase 3 fast weights + slow-weight consolidation,
+    Phase 4 structural extras, Phase 5 MoE experts/router) in one model.
+
+    Outside the unified stack the single-subsystem restrictions of Phases 1-5
+    still apply exactly as before.
+    """
+
+    enabled: bool = False
+    # Slow-weight consolidation target: "structural" (a shared Phase 4 residual
+    # adapter) or "cortex" (the shared transformer cortex). Only used by the
+    # Phase 6.1 learner; the model itself is agnostic.
+    slow_pathway: str = "structural"
+
+    def __post_init__(self) -> None:
+        if self.enabled and self.slow_pathway not in ("structural", "cortex"):
+            raise ValueError(
+                "unified.slow_pathway must be 'structural' or 'cortex', "
+                f"got {self.slow_pathway!r}"
+            )
+
+
+@dataclass
 class DataConfig:
     source: str = "tinystories"  # "tinystories" | "synthetic" | "episodic" | "sessions" | "multidomain"
     # TinyStories: bytes of the official train file prefix to download and keep.
@@ -521,6 +549,7 @@ class Config:
     fast_weights: FastWeightsConfig = field(default_factory=FastWeightsConfig)
     structural: StructuralConfig = field(default_factory=StructuralConfig)
     moe: MoEConfig = field(default_factory=MoEConfig)
+    unified: UnifiedConfig = field(default_factory=UnifiedConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     continual: ContinualConfig = field(default_factory=ContinualConfig)
@@ -543,9 +572,10 @@ class Config:
             if not self.memory.enabled:
                 raise ValueError("train.mode='memory' requires memory.enabled=true")
         if self.hippocampus.enabled:
-            if self.memory.enabled:
+            if self.memory.enabled and not self.unified.enabled:
                 raise ValueError(
-                    "memory.enabled and hippocampus.enabled cannot be combined in Phase 2"
+                    "memory.enabled and hippocampus.enabled cannot be combined in Phase 2 "
+                    "(enable unified.enabled to compose subsystems in Phase 6.1)"
                 )
             for d in self.hippocampus.tap_depths:
                 if not (0 <= d < self.model.n_layers):
@@ -565,17 +595,22 @@ class Config:
             enabled_systems = sum(
                 [self.memory.enabled, self.hippocampus.enabled, self.fast_weights.enabled]
             )
-            if enabled_systems > 1:
+            if enabled_systems > 1 and not self.unified.enabled:
                 raise ValueError(
-                    "memory.enabled, hippocampus.enabled and fast_weights.enabled cannot be combined in Phase 3"
+                    "memory.enabled, hippocampus.enabled and fast_weights.enabled cannot be combined in Phase 3 "
+                    "(enable unified.enabled to compose subsystems in Phase 6.1)"
                 )
         if self.train.mode == "fast" and not self.fast_weights.enabled:
             raise ValueError("train.mode='fast' requires fast_weights.enabled=true")
         if self.structural.enabled:
-            if self.memory.enabled or self.hippocampus.enabled or self.fast_weights.enabled:
+            if (
+                (self.memory.enabled or self.hippocampus.enabled or self.fast_weights.enabled)
+                and not self.unified.enabled
+            ):
                 raise ValueError(
                     "structural.enabled cannot be combined with memory.enabled, "
-                    "hippocampus.enabled or fast_weights.enabled in Phase 4"
+                    "hippocampus.enabled or fast_weights.enabled in Phase 4 "
+                    "(enable unified.enabled to compose subsystems in Phase 6.1)"
                 )
             depths = (
                 self.structural.candidate_depths
@@ -598,14 +633,18 @@ class Config:
                 )
         if self.moe.enabled:
             if (
-                self.memory.enabled
-                or self.hippocampus.enabled
-                or self.fast_weights.enabled
-                or self.structural.enabled
+                (
+                    self.memory.enabled
+                    or self.hippocampus.enabled
+                    or self.fast_weights.enabled
+                    or self.structural.enabled
+                )
+                and not self.unified.enabled
             ):
                 raise ValueError(
                     "moe.enabled cannot be combined with memory.enabled, hippocampus.enabled, "
-                    "fast_weights.enabled or structural.enabled in Phase 5"
+                    "fast_weights.enabled or structural.enabled in Phase 5 "
+                    "(enable unified.enabled to compose subsystems in Phase 6.1)"
                 )
             for d in self.moe.depths:
                 if not (-1 <= d < self.model.n_layers):
@@ -666,7 +705,7 @@ class Config:
                 raise ValueError(
                     "data.continual_sessions * data.continual_pairs cannot exceed data.continual_keys"
                 )
-            if self.hippocampus.enabled or self.memory.enabled:
+            if (self.hippocampus.enabled or self.memory.enabled) and not self.unified.enabled:
                 raise ValueError(
                     "data.source='sessions' (Phase 3 consolidation) requires a plain cortex or "
                     "fast-weight cortex; memory/hippocampus systems are not combined with it"
