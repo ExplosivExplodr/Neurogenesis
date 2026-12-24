@@ -209,7 +209,12 @@ def evaluate_episodic(
         exp_x = batch["experiences"].to(device)
         q_x = batch["queries"].to(device)
         ans = batch["answers"].to(device)
-        if isinstance(model, HippocampalLM):
+        episodic_capable = isinstance(model, HippocampalLM) or (
+            getattr(model, "hippocampus", None) is not None
+            and hasattr(model, "reset_episodic")
+            and hasattr(model, "query_with_feedback")
+        )
+        if episodic_capable:
             model.reset_episodic(b, device=device)
             if model.hippocampus.use_episodic:
                 keys, values = model.encode_experiences(exp_x)
@@ -227,8 +232,8 @@ def evaluate_episodic(
         total_nats += float(F.cross_entropy(last, ans, reduction="sum").item())
         correct += int((last.argmax(dim=-1) == ans).sum().item())
         total += int(ans.numel())
-    if isinstance(model, HippocampalLM):
-        model.hippocampus.clear_episodic()
+    if hasattr(model, "hippocampus") and model.hippocampus is not None and hasattr(model, "clear_episodic"):
+        model.clear_episodic()
     return {
         "accuracy": correct / total,
         "loss": total_nats / total,
