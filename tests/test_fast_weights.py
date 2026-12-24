@@ -73,7 +73,7 @@ class TestFastWeightMemory(unittest.TestCase):
         # positions 0..3 should be affected by the early token while within the horizon
         self.assertGreater((out1[0, 0] - out2[0, 0]).abs().max().item(), 0.0)
         # decay is a learnable parameter in (0, 1)
-        d0 = float(layer.decay)
+        d0 = float(layer.decay.detach())
         self.assertTrue(0.0 < d0 < 1.0)
 
     def test_gradients_at_and_after_zero_gate(self):
@@ -103,13 +103,13 @@ class TestFastWeightMemory(unittest.TestCase):
         with torch.no_grad():
             layer.gate.fill_(0.3)
         opt = torch.optim.SGD(layer.parameters(), lr=0.5)
-        before = float(layer.decay)
+        before = float(layer.decay.detach())
         for _ in range(5):
             opt.zero_grad(set_to_none=True)
             loss = layer(self.h).pow(2).mean()
             loss.backward()
             opt.step()
-        self.assertNotAlmostEqual(float(layer.decay), before, places=4)
+        self.assertNotAlmostEqual(float(layer.decay.detach()), before, places=4)
 
     def test_input_shape_validation(self):
         with self.assertRaises(ValueError):

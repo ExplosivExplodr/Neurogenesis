@@ -29,6 +29,9 @@ from ..config import (
     ModelConfig,
     StructuralConfig,
 )
+from .idea_monotone_read import MonotoneSelfAttention
+from .idea_successor import SuccessorRead
+from .idea_transition import TransitionRead
 from .memory import MemoryLayer
 from .transformer import Block, TransformerLM
 
@@ -36,17 +39,29 @@ from .transformer import Block, TransformerLM
 class ExpandableBlock(Block):
     """A transformer block whose residual contribution is exactly zero at init."""
 
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        *,
+        successor_read: bool = False,
+        source_read: bool = False,
+        monotone_read: bool = False,
+    ) -> None:
         super().__init__(cfg)
+        if monotone_read:
+            self.attn = MonotoneSelfAttention(cfg)
+        read_type = TransitionRead if source_read else SuccessorRead
+        self.successor = read_type(cfg.d_model) if successor_read else None
         with torch.no_grad():
             self.attn.proj.weight.zero_()
             self.mlp.w_down.weight.zero_()
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        # Same as Block.forward; kept explicit so the zero-init identity contract is visible.
-        x = x + F.dropout(
-            self.attn(self.attn_norm(x), cos, sin), p=self.dropout, training=self.training
-        )
+        normalized = self.attn_norm(x)
+        delta = self.attn(normalized, cos, sin)
+        if self.successor is not None:
+            delta = delta + self.successor(normalized)
+        x = x + F.dropout(delta, p=self.dropout, training=self.training)
         x = x + self.mlp(self.ffn_norm(x))
         return x
 

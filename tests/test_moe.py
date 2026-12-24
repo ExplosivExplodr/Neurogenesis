@@ -295,6 +295,44 @@ class TestMoEModel(unittest.TestCase):
         self.assertEqual(mlp.last_routing["d-1"]["gates"].shape, (2, 8, 1))
         self.assertGreaterEqual(float(mlp.last_aux_loss.item()), 0.0)
 
+    def test_router_preserves_tap_signal_and_gradients_with_zero_assoc_values(self):
+        router = HippocampalRouter(self.cfg.model, self.cfg.moe, [-1]).eval()
+        router.add_expert("e0", replay_head=False)
+        with torch.no_grad():
+            router.hippocampus.assoc_values.zero_()
+
+        taps = torch.randn(2, 8, self.cfg.model.d_model)
+        logits = router.route(torch.zeros_like(taps), {-1: taps}, ["e0"])
+        self.assertFalse(torch.allclose(router.last_query[0], router.last_query[1]))
+        self.assertFalse(torch.allclose(logits[0], logits[1]))
+
+        logits.sum().backward()
+        grad = router.hippocampus.tap_proj[0].weight.grad
+        self.assertIsNotNone(grad)
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(grad.norm().item(), 0.0)
+
+    def test_forced_gate_mask_at_both_boundaries(self):
+        cfg = make_cfg(depths=[-1, 0], initial_kinds=["adapter", "memory_layer"])
+        model = self._model(cfg)
+        idx = torch.randint(0, 20, (2, 4))
+        mask = torch.tensor([[0, 0, 1, 1], [0, 1, 1, 1]])
+        model.set_routing_override({"d-1": "e1", "d0": "e0"})
+        model.set_forced_gate_mask(mask)
+        model(idx)
+        for lid, selected in (("d-1", 1), ("d0", 0)):
+            gates = model.last_routing[lid]["gates"]
+            self.assertTrue(torch.equal(gates[..., selected], mask))
+            self.assertEqual(gates[..., 1 - selected].count_nonzero().item(), 0)
+        with self.assertRaises(ValueError):
+            model.set_forced_gate_mask(mask.unsqueeze(-1))
+        for wrong in (mask[:1], mask[:, :1]):
+            model.set_forced_gate_mask(wrong)
+            with self.assertRaises(ValueError):
+                model(idx)
+        model.clear_routing_override()
+        self.assertIsNone(model._forced_gate_mask)
+
     def test_forced_expert_and_overrides(self):
         cfg = make_cfg(initial_kinds=["adapter", "memory_layer"])
         model = self._model(cfg)
@@ -362,6 +400,34 @@ class TestTrainingAndDiagnostics(unittest.TestCase):
         changed = [k for k in before if not torch.equal(before[k], after[k])]
         self.assertTrue(changed)
         self.assertTrue(all(".experts.e0." in k for k in changed), changed)
+
+    def test_train_expert_repeats_causal_masks_and_restores_override(self):
+        initial = {k: v.clone() for k, v in self.model.state_dict().items()}
+        previous = torch.ones(1, 1)
+        self.model.set_routing_override({"d-1": "e1"})
+        self.model.set_forced_gate_mask(previous)
+
+        def run():
+            self.model.load_state_dict(initial)
+            masks = []
+            with self.model.moe["d-1"].register_forward_hook(
+                lambda layer, args, output: masks.append(layer.last_gates[..., 0].clone())
+            ):
+                info = train_expert(self.model, "d-1", "e0", self.cfg, seed_offset=7, force_gate=True)
+            self.assertIs(self.model._forced_gate_mask, previous)
+            self.assertEqual(self.model._routing_override, {"d-1": "e1"})
+            return info, torch.stack(masks), state_dict_digest(self.model)
+
+        first, masks, digest = run()
+        second, repeated, repeated_digest = run()
+        self.assertEqual(first, second)
+        self.assertEqual(digest, repeated_digest)
+        self.assertTrue(torch.equal(masks, repeated))
+        self.assertTrue((masks[..., 0] == 0).any())
+        self.assertTrue((masks[..., 0] == 1).any())
+        self.assertTrue((masks[..., -1] == 1).all())
+        self.assertTrue((masks.diff(dim=-1) >= 0).all())
+        self.assertFalse(torch.equal(masks[0], masks[1]))
 
     def test_train_expert_actual_gate_keeps_router_frozen(self):
         router_digest = state_dict_digest(self.model.moe["d-1"].router)
