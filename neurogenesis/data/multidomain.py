@@ -92,3 +92,55 @@ def multidomain_train_batch(
     gen = torch.Generator()
     gen.manual_seed((int(seed) * 1_000_003 + int(step) * 97 + 53) % (2**63 - 1))
     return sample_multidomain_batch(data_cfg, batch_size, gen, domains=domains)
+
+
+def expected_multidomain_answers(x: torch.Tensor, n_keys: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Re-derive the answer for each example from its tokens alone.
+
+    Returns `(expected, valid)`. `valid` is False when a marker is not one of
+    the three known rule markers, the query key is missing from the pairs, or
+    the key/value token ranges are malformed. This is the independent check
+    used to verify learning signals before training on a batch.
+    """
+    if x.dim() != 2 or x.size(1) < 4 or x.size(1) % 2 != 0:
+        raise ValueError(f"multidomain examples must be (B, 2n+2), got {tuple(x.shape)}")
+    k = int(n_keys)
+    if k <= 0:
+        raise ValueError("n_keys must be positive")
+    n_tokens = x.size(1)
+    n_pairs = (n_tokens - 2) // 2
+    keys = x[:, 0 : 2 * n_pairs : 2]
+    values = x[:, 1 : 2 * n_pairs : 2]
+    marker = x[:, -2]
+    query = x[:, -1]
+    b = x.size(0)
+    expected = torch.full((b,), -1, dtype=torch.long, device=x.device)
+    valid = (marker >= 2 * k) & (marker <= 2 * k + 2)
+    valid &= (keys >= 0) & (keys < k)
+    valid &= (values >= k) & (values < 2 * k)
+    # Query must be a key present in the example.
+    query_is_key = (query.unsqueeze(1) == keys).any(dim=1)
+    valid &= query_is_key
+    slots = (query.unsqueeze(1) == keys).float().argmax(dim=1)
+    domain = marker - 2 * k
+    for i in range(b):
+        if not bool(valid[i]):
+            continue
+        d = int(domain[i].item())
+        if d == 0:  # recall
+            expected[i] = values[i, int(slots[i].item())]
+        elif d == 1:  # first
+            expected[i] = values[i, 0]
+        else:  # repeat
+            expected[i] = query[i]
+    return expected, valid
+
+
+def verify_multidomain_batch(
+    x: torch.Tensor, y: torch.Tensor, n_keys: int
+) -> tuple[torch.Tensor, int]:
+    """Return `(mask, rejected_count)` for a candidate labelled batch."""
+    expected, valid = expected_multidomain_answers(x, n_keys)
+    mask = valid & (expected == y.to(x.device))
+    rejected = int((~mask).sum().item())
+    return mask, rejected

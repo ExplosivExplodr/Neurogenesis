@@ -301,6 +301,9 @@ def check_resume_compatibility(meta: dict, cfg: Config) -> None:
     saved_moe = saved.get("moe")
     if saved_moe is not None and saved_moe != cfg.to_dict().get("moe"):
         problems.append("moe config differs")
+    saved_unified = saved.get("unified")
+    if saved_unified is not None and saved_unified != cfg.to_dict().get("unified"):
+        problems.append("unified config differs")
     saved_train = saved.get("train", {})
     for key in ("mode", "seed", "batch_size", "seq_len", "steps", "warmup_steps",
                 "min_lr_ratio", "lr", "weight_decay", "grad_clip"):

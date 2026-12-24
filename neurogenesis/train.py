@@ -31,11 +31,16 @@ from .eval import (
     evaluate_multidomain,
     evaluate_synthetic,
 )
-from .model import FastWeightLM, HippocampalLM, PlasticLM, TransformerLM
+from .model import FastWeightLM, HippocampalLM, PlasticLM, TransformerLM, UnifiedLM
 from .seeding import configure_determinism, resolve_device, set_seed
 
 
 def build_model(cfg: Config, device: torch.device | None = None) -> torch.nn.Module:
+    if cfg.unified.enabled:
+        model: torch.nn.Module = UnifiedLM(cfg)
+        if device is not None:
+            model = model.to(device)
+        return model
     if cfg.hippocampus.enabled:
         model: torch.nn.Module = HippocampalLM(cfg.model, cfg.hippocampus)
     elif cfg.memory.enabled:
@@ -189,10 +194,15 @@ def train(
             "data.source='sessions' is the Phase 3 continual-learning task; run it with "
             "neurogenesis.consolidation.consolidate_sessions / ContinualTrainer (or scripts/run_phase3.py)"
         )
-    if cfg.moe.enabled:
+    if cfg.moe.enabled and not cfg.unified.enabled:
         raise ValueError(
             "moe.enabled models are managed through neurogenesis.moe.MoEManager / MoELM, "
             "not the baseline train() loop"
+        )
+    if cfg.unified.enabled:
+        raise ValueError(
+            "unified.enabled models are driven through neurogenesis.unified / UnifiedLM "
+            "(or scripts/run_phase61.py), not the baseline train() loop"
         )
     if init_from is not None and resume is not None:
         raise ValueError("pass either init_from (fresh run from an anchor) or resume, not both")

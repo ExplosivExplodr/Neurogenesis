@@ -467,8 +467,8 @@ def expert_feasibility(model: MoELM, cfg: Config, proposal: Proposal) -> str | N
     mc = cfg.moe
     if not mc.enabled:
         return "moe.enabled=false"
-    if not isinstance(model, MoELM):
-        return "model is not a MoELM"
+    if not (hasattr(model, "moe") and hasattr(model, "cortex")):
+        return "model does not have MoE layers (expected MoELM or UnifiedLM)"
     if proposal.module_type not in mc.allowed_kinds:
         return f"expert kind {proposal.module_type!r} not in allowed_kinds {mc.allowed_kinds}"
     depth = int(proposal.after_base_depth)
@@ -536,37 +536,41 @@ def load_moe_checkpoint(path: str | Path, cfg: Config | None = None) -> tuple[Mo
 
 
 def _protected_digest(
-    model: MoELM, skip_layer: str | None = None, skip_expert: str | None = None
+    model: torch.nn.Module, skip_layer: str | None = None, skip_expert: str | None = None
 ) -> str:
-    """Digest of cortex + routers (minus the new expert's key/bias) + other experts."""
+    """Digest of every model tensor except the candidate expert (and its router key/bias).
+
+    Works for both `MoELM` (cortex + experts + routers) and `UnifiedLM` (which
+    additionally protects the global hippocampus, fast weights, memory layers
+    and structural extras).
+    """
     h = hashlib.sha256()
-
-    def feed_module(label: str, module: torch.nn.Module, skip_keys: tuple[str, ...] = ()) -> None:
-        h.update(label.encode("utf-8"))
-        skipped = set(skip_keys)
-        for key, value in sorted(module.state_dict().items()):
-            if key in skipped:
-                continue
-            h.update(key.encode("utf-8"))
-            t = value.detach().to("cpu").contiguous()
-            h.update(str(tuple(t.shape)).encode("utf-8"))
-            h.update(str(t.dtype).encode("utf-8"))
-            h.update(t.numpy().tobytes())
-
-    feed_module("cortex", model.cortex)
-    for lid, layer in model.moe.items():
-        skip_keys: tuple[str, ...] = ()
-        if lid == skip_layer and skip_expert is not None:
-            skip_keys = (
-                f"expert_keys.{skip_expert}",
-                f"expert_bias.{skip_expert}",
-            )
-        feed_module(f"router:{lid}", layer.router, skip_keys=skip_keys)
-        for eid, module in layer.experts.items():
-            if lid == skip_layer and eid == skip_expert:
-                continue
-            feed_module(f"expert:{lid}:{eid}", module)
+    skip_prefix = (
+        f"moe.{skip_layer}.experts.{skip_expert}."
+        if skip_layer is not None and skip_expert is not None
+        else None
+    )
+    skip_router_keys = set()
+    if skip_layer is not None and skip_expert is not None:
+        skip_router_keys = {
+            f"moe.{skip_layer}.router.expert_keys.{skip_expert}",
+            f"moe.{skip_layer}.router.expert_bias.{skip_expert}",
+        }
+    for key, value in sorted(model.state_dict().items()):
+        if skip_prefix is not None and key.startswith(skip_prefix):
+            continue
+        if key in skip_router_keys:
+            continue
+        h.update(key.encode("utf-8"))
+        t = value.detach().to("cpu").contiguous()
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(str(t.dtype).encode("utf-8"))
+        h.update(t.numpy().tobytes())
     return h.hexdigest()
+
+
+def _is_unified_model(model: torch.nn.Module) -> bool:
+    return hasattr(model, "full_config") and type(model).__name__ == "UnifiedLM"
 
 
 @dataclass
@@ -620,8 +624,8 @@ class MoEManager:
         cfg = cfg.validate()
         if not cfg.moe.enabled:
             raise ValueError("MoEManager requires moe.enabled=true")
-        if not isinstance(model, MoELM):
-            raise TypeError("MoEManager requires a MoELM")
+        if not (hasattr(model, "moe") and hasattr(model, "cortex")):
+            raise TypeError("MoEManager requires a MoELM or a UnifiedLM with moe.enabled")
         self.cfg = cfg
         self.device = torch.device(device)
         self.model = model.to(self.device)
@@ -798,25 +802,40 @@ class MoEManager:
                 self.cfg_checkpoint_dir()
                 / f"round{self._accepted_count}_{proposal.module_type}_d{proposal.after_base_depth}"
             )
-            meta = save_moe_checkpoint(
-                arch_checkpoint,
-                model,
-                self.cfg,
-                step=self._accepted_count,
-                metrics={
-                    "score_before": score_before["score"],
-                    "score_after": score_after["score"],
-                    "relative_improvement": rel,
-                    "raw_after": score_after["raw"],
-                },
-                extra={
-                    "proposal": proposal.to_dict(),
-                    "layer_id": lid,
-                    "expert_id": expert_id,
-                    "train_info": train_info,
-                },
-                data_fingerprint=getattr(self.data, "fingerprint", None),
-            )
+            checkpoint_extra = {
+                "proposal": proposal.to_dict(),
+                "layer_id": lid,
+                "expert_id": expert_id,
+                "train_info": train_info,
+            }
+            checkpoint_metrics = {
+                "score_before": score_before["score"],
+                "score_after": score_after["score"],
+                "relative_improvement": rel,
+                "raw_after": score_after["raw"],
+            }
+            if _is_unified_model(model):
+                from .unified import save_unified_checkpoint
+
+                meta = save_unified_checkpoint(
+                    arch_checkpoint,
+                    model,
+                    self.cfg,
+                    step=self._accepted_count,
+                    metrics=checkpoint_metrics,
+                    extra=checkpoint_extra,
+                    data_fingerprint=getattr(self.data, "fingerprint", None),
+                )
+            else:
+                meta = save_moe_checkpoint(
+                    arch_checkpoint,
+                    model,
+                    self.cfg,
+                    step=self._accepted_count,
+                    metrics=checkpoint_metrics,
+                    extra=checkpoint_extra,
+                    data_fingerprint=getattr(self.data, "fingerprint", None),
+                )
             checkpoint_path = str(arch_checkpoint)
             reason = (
                 f"accepted: relative improvement {rel:.6f} >= {mc.min_relative_improvement} "
@@ -917,7 +936,12 @@ class MoEManager:
         return list(self.history)
 
     def restore(self, checkpoint_path: str | Path) -> MoELM:
-        model, meta = load_moe_checkpoint(checkpoint_path, self.cfg)
+        if _is_unified_model(self.model):
+            from .unified import load_unified_checkpoint
+
+            model, meta = load_unified_checkpoint(checkpoint_path, self.cfg)
+        else:
+            model, meta = load_moe_checkpoint(checkpoint_path, self.cfg)
         self.model = model.to(self.device)
         self.log(f"[moe] restored architecture from {checkpoint_path} (step {meta['step']})")
         return self.model
@@ -927,7 +951,12 @@ class MoEManager:
         return {
             "architecture": self.current_architecture(),
             "experts": stats,
-            "params_total": stats["total_params"],
+            "params_total": int(
+                stats.get(
+                    "total_params",
+                    sum(p.numel() for p in self.model.parameters()),
+                )
+            ),
             "accepted": int(sum(1 for r in self.history if r.accepted)),
             "attempts": len(self.history),
             "history": [r.to_dict() for r in self.history],

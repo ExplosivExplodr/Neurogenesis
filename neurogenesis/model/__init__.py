@@ -17,6 +17,7 @@ from .structural import (
     make_structural_module,
 )
 from .transformer import TransformerLM, count_parameters
+from .unified import UnifiedLM
 
 __all__ = [
     "TransformerLM",
@@ -33,6 +34,7 @@ __all__ = [
     "MoELM",
     "make_expert",
     "count_expert_params",
+    "UnifiedLM",
     "ExpandableBlock",
     "ExpandableLM",
     "ResidualAdapter",
