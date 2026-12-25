@@ -28,8 +28,8 @@ import torch.nn.functional as F
 
 from .checkpoint import load_checkpoint, save_checkpoint
 from .config import Config
-from .consolidation import _penalty, uses_ewc, uses_l2sp, uses_replay
-from .data.lm import load_prepared, sample_lm_batch
+from .consolidation import uses_ewc, uses_l2sp, uses_replay
+from .data.lm import load_prepared
 from .data.multidomain import verify_multidomain_batch
 from .data.sessions import make_sessions
 from .eval import (
@@ -257,10 +257,18 @@ def _train_params(
     device = next(model.parameters()).device
     model.to(device)
     previous_grad = _set_requires_grad(model, params)
-    if hasattr(model, "clear_routing_override") and not keep_routing_override:
-        model.set_routing_override(None)
-    if force_routing_override is not None and hasattr(model, "set_routing_override"):
+    previous_override = (
+        dict(model._routing_override)
+        if getattr(model, "_routing_override", None) is not None
+        else None
+    )
+    previous_mask = getattr(model, "_forced_gate_mask", None)
+    if hasattr(model, "set_routing_override") and not keep_routing_override:
         model.set_routing_override(force_routing_override)
+    elif force_routing_override is not None and hasattr(model, "set_routing_override"):
+        model.set_routing_override(force_routing_override)
+    if hasattr(model, "set_forced_gate_mask") and not keep_routing_override:
+        model.set_forced_gate_mask(None)
     opt = torch.optim.AdamW(
         params, lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay
     )
@@ -287,8 +295,10 @@ def _train_params(
             opt.step()
             sched.step()
     finally:
-        if force_routing_override is not None and hasattr(model, "clear_routing_override") and not keep_routing_override:
-            model.clear_routing_override()
+        if hasattr(model, "set_routing_override") and not keep_routing_override:
+            model.set_routing_override(previous_override)
+        if hasattr(model, "set_forced_gate_mask") and not keep_routing_override:
+            model.set_forced_gate_mask(previous_mask)
         _restore_requires_grad(previous_grad)
         model.eval()
     return {
@@ -468,8 +478,16 @@ def train_slow_adapter(
     l2_ref = [p.detach().clone() for p in params] if use_l2 else None
 
     previous_grad = _set_requires_grad(model, params)
+    previous_override = (
+        dict(model._routing_override)
+        if getattr(model, "_routing_override", None) is not None
+        else None
+    )
+    previous_mask = getattr(model, "_forced_gate_mask", None)
     if hasattr(model, "set_routing_override"):
         model.set_routing_override(None)
+    if hasattr(model, "set_forced_gate_mask"):
+        model.set_forced_gate_mask(None)
     model.clear_episodic()
     opt = torch.optim.AdamW(
         params, lr=lr, betas=(0.9, 0.95), weight_decay=float(cc.weight_decay)
@@ -478,7 +496,9 @@ def train_slow_adapter(
         opt,
         lambda s: lr_lambda(s, int(cc.warmup_steps), steps, float(cc.min_lr_ratio)),
     )
-    fisher_acc = [torch.zeros_like(p) for p in params]
+    fisher_acc = [torch.zeros_like(p) for p in params] if use_ewc else None
+    ewc_lam = float(cc.ewc_lambda)
+    l2_lam = float(cc.l2sp_lambda)
     losses: list[float] = []
     rejected_total = 0
     model.train()
@@ -493,41 +513,36 @@ def train_slow_adapter(
             opt.zero_grad(set_to_none=True)
             loss = task_loss(model, cfg, x, y)
             losses.append(float(loss.detach().item()))
-            task_grads = torch.autograd.grad(loss, params, retain_graph=True)
-            for f, g in zip(fisher_acc, task_grads):
-                f.add_(g.detach().pow(2) / float(max(1, steps - step)))
-            grads = list(task_grads)
-            if use_ewc and fisher_pen is not None and ref_pen is not None:
-                pen = _penalty(params, fisher_pen, ref_pen, float(cc.ewc_lambda), "ewc")
-                if pen is not None:
-                    pen_grads = torch.autograd.grad(pen, params, retain_graph=False)
-                    grads = [g + pg for g, pg in zip(grads, pen_grads)]
-            if use_l2 and l2_ref is not None:
-                pen = _penalty(params, None, l2_ref, float(cc.l2sp_lambda), "l2sp")
-                if pen is not None:
-                    pen_grads = torch.autograd.grad(pen, params, retain_graph=False)
-                    grads = [g + pg for g, pg in zip(grads, pen_grads)]
+            task_grads = torch.autograd.grad(loss, params, retain_graph=False)
+            with torch.no_grad():
+                if fisher_acc is not None:
+                    for f, g in zip(fisher_acc, task_grads):
+                        f.addcmul_(g, g)
+                for i, (p, g) in enumerate(zip(params, task_grads)):
+                    grad = g.clone()
+                    if use_ewc and fisher_pen is not None and ref_pen is not None and ewc_lam > 0:
+                        grad.addcmul_(fisher_pen[i], p - ref_pen[i], value=2.0 * ewc_lam)
+                    if use_l2 and l2_ref is not None and l2_lam > 0:
+                        grad.add_(p - l2_ref[i], alpha=2.0 * l2_lam)
+                    p.grad = grad
             if cc.grad_clip > 0:
-                total_norm = torch.sqrt(
-                    sum((g.detach().pow(2).sum() for g in grads), torch.zeros((), device=device))
-                )
-                clip_coef = float(cc.grad_clip) / (float(total_norm) + 1e-6)
-                if clip_coef < 1.0:
-                    grads = [g * clip_coef for g in grads]
-            for p, g in zip(params, grads):
-                p.grad = g
+                torch.nn.utils.clip_grad_norm_(params, float(cc.grad_clip))
             opt.step()
             sched.step()
-            for p in params:
-                p.grad = None
+            opt.zero_grad(set_to_none=True)
     finally:
+        if hasattr(model, "set_routing_override"):
+            model.set_routing_override(previous_override)
+        if hasattr(model, "set_forced_gate_mask"):
+            model.set_forced_gate_mask(previous_mask)
         _restore_requires_grad(previous_grad)
         model.eval()
 
     # Update EWC state (blended with the previous state) for the next cycle.
     next_state = dict(state)
-    if use_ewc:
-        new_fisher = {n: f.detach().cpu().clone() for n, f in zip(names, fisher_acc)}
+    if use_ewc and fisher_acc is not None:
+        denom = float(max(1, len(losses)))
+        new_fisher = {n: (f / denom).detach().cpu().clone() for n, f in zip(names, fisher_acc)}
         if fisher_state:
             decay = float(cc.fisher_decay)
             blended = {}

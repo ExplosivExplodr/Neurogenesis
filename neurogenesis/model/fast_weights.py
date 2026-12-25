@@ -102,8 +102,8 @@ class FastWeightMemory(nn.Module):
         causal = idx[:, None] >= idx[None, :]
         distance = (idx[:, None] - idx[None, :]).clamp(min=0).to(h.dtype)
         decay = lam.pow(distance) * causal
-        scores = torch.einsum("btd,bsd->bts", q, k) * (self.d_k ** -0.5) * decay
-        num = torch.einsum("bts,bsd->btd", scores, v)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_k ** -0.5) * decay
+        num = torch.matmul(scores, v)
         den = scores.sum(dim=-1, keepdim=True).clamp(min=1e-6)
         read = num / den
         return h + self._read_to_hidden(read)

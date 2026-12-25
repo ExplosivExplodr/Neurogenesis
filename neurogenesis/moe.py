@@ -161,9 +161,9 @@ def train_expert(
 ) -> dict:
     """Train only one expert on the configured task; everything else stays frozen.
 
-    With `force_gate=True` routing is forced to this expert with gate 1 so the
-    expert learns its residual in isolation (used for the specialization
-    benchmark). With `force_gate=False` (dynamic creation) the current router
+    With `force_gate=True` only this expert is active in its layer, starting
+    at a deterministic per-sequence onset that can include the first token.
+    With `force_gate=False` (dynamic creation) the current router
     gates are kept, so the expert learns to contribute through its actual
     routing gate in the existing mixture.
     """
@@ -191,6 +191,7 @@ def train_expert(
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: lr_lambda(s, mc.warmup_steps, budget, mc.min_lr_ratio)
     )
+    previous_mask = getattr(model, "_forced_gate_mask", None)
     previous_override = None
     if getattr(model, "_routing_override", None) is not None:
         previous_override = dict(model._routing_override)
@@ -198,14 +199,31 @@ def train_expert(
         model.set_routing_override({layer_id: expert_id})
     else:
         model.set_routing_override(None)
-    model.train()
     losses: list[float] = []
     try:
+        model.set_forced_gate_mask(None)
+        model.train()
         for step in range(budget):
             x, y = task_batch(cfg, data, int(seed_offset) + step, domains=domains)
             x, y = x.to(device), y.to(device)
             opt.zero_grad(set_to_none=True)
-            loss = task_loss(model, cfg, x, y)
+            if force_gate and x.size(1) > 1:
+                b, t = x.shape
+                gen = torch.Generator().manual_seed(
+                    (int(mc.seed) * 1_000_003 + (int(seed_offset) + step) * 131 + 17)
+                    % (2**63 - 1)
+                )
+                onset = torch.randint(0, t, (b, 1), generator=gen, device="cpu")
+                full = torch.rand((b, 1), generator=gen, device="cpu") < 0.5
+                onset = torch.where(full, torch.zeros_like(onset), onset)
+                mask = (torch.arange(t, device="cpu").unsqueeze(0) >= onset).to(
+                    device=device, dtype=torch.float32
+                )
+                model.set_forced_gate_mask(mask)
+            try:
+                loss = task_loss(model, cfg, x, y)
+            finally:
+                model.set_forced_gate_mask(None)
             losses.append(float(loss.detach().item()))
             loss.backward()
             if mc.grad_clip > 0:
@@ -225,6 +243,7 @@ def train_expert(
                     break
     finally:
         model.set_routing_override(previous_override)
+        model.set_forced_gate_mask(previous_mask)
         model.eval()
     return {
         "steps": len(losses),
@@ -258,7 +277,16 @@ def _fit_replay_head(model, cfg, domains, seed_offset, device, head):
         positive = ids == DOMAIN_INDEX[target]
         if not positive.any() or positive.all():
             raise ValueError("replay must include both positive and negative examples")
-        features = router.replay_features({-1: model.cortex.tok_emb(x)}) * router.scale
+        tap = model.cortex.tok_emb(x)
+        if _is_unified_model(model):
+            slot = model._fast_slot.get(-1)
+            if slot is not None:
+                tap = model.fast[slot](tap)
+            for mid in model._extras_by_depth().get(-1, []):
+                tap = model._forward_extra(
+                    model.extra[mid], tap, model.cortex.rope_cos, model.cortex.rope_sin
+                )
+        features = router.replay_features({-1: tap}) * router.scale
         # Only the answer position needs a positive gate. Protect all old prefixes.
         pos = features[positive, -1]
         neg = features[~positive].flatten(0, 1)

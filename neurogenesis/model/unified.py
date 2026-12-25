@@ -36,7 +36,12 @@ from ..config import Config, HippocampusConfig, MemoryConfig, ModelConfig, Struc
 from .fast_weights import FastWeightMemory
 from .hippocampus import Hippocampus
 from .memory import MemoryLayer
-from .moe import MoELayer, count_expert_params
+from .moe import (
+    MoELayer,
+    count_expert_params,
+    restore_moe_expert,
+    serialize_moe_expert,
+)
 from .structural import ExpandableLM, make_structural_module, module_uses_rope
 from .transformer import TransformerLM
 
@@ -94,6 +99,9 @@ class UnifiedLM(ExpandableLM):
                     lid, depth, model_cfg, cfg.moe, create_initial=create_initial
                 )
         self._routing_override: dict[str, str] | None = None
+        self._forced_gate_mask: torch.Tensor | None = None
+        self._extras_cache_key: tuple[str, ...] | None = None
+        self._extras_cache: dict[int, list[str]] | None = None
         self.last_aux_loss = torch.zeros(())
         self.last_routing: dict[str, dict] = {}
         self.last_hippocampus_relationship: torch.Tensor | None = None
@@ -106,10 +114,7 @@ class UnifiedLM(ExpandableLM):
             "moe": {
                 lid: {
                     "depth": int(layer.depth),
-                    "experts": [
-                        {"id": eid, "kind": layer.expert_kinds[eid]}
-                        for eid in layer.expert_order
-                    ],
+                    "experts": [serialize_moe_expert(layer, eid) for eid in layer.expert_order],
                 }
                 for lid, layer in self.moe.items()
             },
@@ -150,8 +155,9 @@ class UnifiedLM(ExpandableLM):
                 f"architecture MoE layers {sorted(moe_spec)} do not match configured "
                 f"depths {sorted(model.moe.keys())}"
             )
-        seen_ids: set[str] = set()
         for lid, layer in model.moe.items():
+            # IDs are local to a layer: d-1.e0 and d0.e0 are distinct experts.
+            seen_ids: set[str] = set()
             spec = moe_spec[lid]
             if not isinstance(spec, dict) or "experts" not in spec:
                 raise ValueError(f"architecture MoE layer {lid!r} must contain 'experts'")
@@ -167,11 +173,14 @@ class UnifiedLM(ExpandableLM):
                 if eid in seen_ids:
                     raise ValueError(f"duplicate expert id {eid!r} in architecture")
                 seen_ids.add(eid)
-                layer.add_expert(str(item["kind"]), expert_id=eid)
+                restore_moe_expert(layer, item)
         return model
 
     # -- structural helpers --------------------------------------------------
     def _extras_by_depth(self) -> dict[int, list[str]]:
+        key = tuple(self.stack)
+        if self._extras_cache_key == key and self._extras_cache is not None:
+            return self._extras_cache
         mapping: dict[int, list[str]] = {-1: []}
         for k in range(self.model_config.n_layers):
             mapping[k] = []
@@ -181,17 +190,29 @@ class UnifiedLM(ExpandableLM):
                 current = int(token.split(":", 1)[1])
             elif token.startswith("extra:"):
                 mapping.setdefault(current, []).append(token.split(":", 1)[1])
+        self._extras_cache_key = key
+        self._extras_cache = mapping
         return mapping
 
     # -- MoE expert edits / routing overrides --------------------------------
-    def add_expert(self, layer_id: str, kind: str, expert_id: str | None = None) -> str:
+    def add_expert(
+        self,
+        layer_id: str,
+        kind: str,
+        expert_id: str | None = None,
+        *,
+        replay_head: bool = False,
+        **kwargs,
+    ) -> str:
         if layer_id not in self.moe:
             raise KeyError(f"unknown MoE layer {layer_id!r}; have {sorted(self.moe.keys())}")
         if kind not in self.moe_config.allowed_kinds:
             raise ValueError(
                 f"expert kind {kind!r} not in allowed_kinds {self.moe_config.allowed_kinds}"
             )
-        return self.moe[layer_id].add_expert(kind, expert_id=expert_id)
+        return self.moe[layer_id].add_expert(
+            kind, expert_id=expert_id, replay_head=replay_head, **kwargs
+        )
 
     def remove_expert(self, layer_id: str, expert_id: str) -> nn.Module:
         if layer_id not in self.moe:
@@ -211,8 +232,14 @@ class UnifiedLM(ExpandableLM):
             validated[str(lid)] = str(eid)
         self._routing_override = validated
 
+    def set_forced_gate_mask(self, mask: torch.Tensor | None) -> None:
+        if mask is not None and mask.dim() != 2:
+            raise ValueError("forced gate mask must have shape (B, T)")
+        self._forced_gate_mask = mask
+
     def clear_routing_override(self) -> None:
         self._routing_override = None
+        self._forced_gate_mask = None
 
     # -- parameter views -----------------------------------------------------
     def cortex_parameters(self):
@@ -318,7 +345,11 @@ class UnifiedLM(ExpandableLM):
 
     # -- forward backbone ----------------------------------------------------
     def _backbone(
-        self, idx: torch.Tensor, *, force_experts: dict[str, str] | None = None
+        self,
+        idx: torch.Tensor,
+        *,
+        force_experts: dict[str, str] | None = None,
+        logit_deltas: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         cortex = self.cortex
         if idx.size(1) > self.model_config.max_seq_len:
@@ -345,7 +376,15 @@ class UnifiedLM(ExpandableLM):
                 return hidden
             layer = self.moe[lid]
             forced = override_map.get(lid) if override_map else None
-            out, _, aux = layer(hidden, cos, sin, taps, force_expert=forced)
+            out, _, aux = layer(
+                hidden,
+                cos,
+                sin,
+                taps,
+                force_expert=forced,
+                force_gate_mask=self._forced_gate_mask if forced is not None else None,
+                logit_deltas=logit_deltas,
+            )
             aux_total = aux if aux_total is None else aux_total + aux
             self.last_routing[lid] = {
                 "gates": layer.last_gates,
@@ -359,7 +398,9 @@ class UnifiedLM(ExpandableLM):
             x = self.fast[slot](x)
         for mid in extras.get(-1, []):
             x = self._forward_extra(self.extra[mid], x, cos, sin)
+        taps[-1] = x
         x = apply_moe("d-1", x)
+        taps[-1] = x
 
         # Base blocks and their boundaries.
         for depth, block in enumerate(cortex.blocks):
@@ -401,7 +442,8 @@ class UnifiedLM(ExpandableLM):
         *,
         force_experts: dict[str, str] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        x, taps = self._backbone(idx, force_experts=force_experts)
+        logit_deltas: list[torch.Tensor] = []
+        x, taps = self._backbone(idx, force_experts=force_experts, logit_deltas=logit_deltas)
         fused = self._hippocampus_fused(taps)
         if self.hippocampus is not None and fused is not None:
             query = self.hippocampus.query_net(fused)
@@ -409,6 +451,8 @@ class UnifiedLM(ExpandableLM):
             x = x + self.hippocampus.feedback(read)
         x = self.cortex.norm(x)
         logits = self.cortex.lm_head(x)
+        for delta in logit_deltas:
+            logits = logits + delta.to(logits.dtype)
         if targets is None:
             return logits
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
@@ -458,7 +502,8 @@ class UnifiedLM(ExpandableLM):
         hippocampus = self._require_hippocampus()
         if idx.dim() != 2 or idx.size(1) != 2:
             raise ValueError(f"query_with_feedback expects (N, 2) sequences, got {tuple(idx.shape)}")
-        hidden, taps = self._backbone(idx)
+        logit_deltas: list[torch.Tensor] = []
+        hidden, taps = self._backbone(idx, logit_deltas=logit_deltas)
         fused = self._hippocampus_fused(taps)
         assert fused is not None
         query = hippocampus.query_net(fused[:, 1])
@@ -473,6 +518,8 @@ class UnifiedLM(ExpandableLM):
         feedback = hippocampus.feedback(read)
         hidden = torch.cat([hidden[:, :-1], hidden[:, -1:] + feedback.unsqueeze(1)], dim=1)
         logits = self.cortex.lm_head(self.cortex.norm(hidden))
+        for delta in logit_deltas:
+            logits = logits + delta.to(logits.dtype)
         if targets is None:
             return logits
         loss = F.cross_entropy(logits[:, -1, :].float(), targets)

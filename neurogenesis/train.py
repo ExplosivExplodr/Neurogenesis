@@ -116,7 +116,12 @@ def episodic_step_loss(
     answers = batch["answers"].to(device)
     n_streams = int(batch["n_streams"].item())
     n_pairs = int(batch["n_pairs"].item())
-    if isinstance(model, HippocampalLM):
+    episodic_capable = isinstance(model, HippocampalLM) or (
+        getattr(model, "hippocampus", None) is not None
+        and hasattr(model, "reset_episodic")
+        and hasattr(model, "query_with_feedback")
+    )
+    if episodic_capable:
         model.reset_episodic(n_streams, device=device)
         if model.hippocampus.use_episodic:
             keys, values = model.encode_experiences(exp_x)

@@ -177,9 +177,11 @@ def cmd_text(args) -> int:
     torch.set_num_threads(1)
     result = run(args.files, args.out, seed=args.seed, cycles=args.cycles, steps=args.steps,
                  capacity=args.capacity, experts=args.experts, router=args.router,
-                 tolerance=args.tolerance, resume=args.resume)
+                 tolerance=args.tolerance, resume=args.resume, seq_len=args.seq_len,
+                 d_model=args.d_model, routing_mode=args.routing_mode)
     print(json.dumps({"mean_bpb": result["mean_bpb"], "forgetting_bpb": result["forgetting_bpb"],
-                      "cycles": len(result["history"]), "checkpoint": str(args.out / "last")}, indent=2))
+                      "cycles": len(result["history"]), "checkpoint": str(args.out / "last"),
+                      "experts": len(result["specialization"]["expert_order"])}, indent=2))
     return 0
 
 
@@ -244,6 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--capacity", type=int, default=64, help="total replay windows per cycle")
     p.add_argument("--experts", type=int, default=3, help="maximum number of experts")
     p.add_argument("--router", choices=("hippocampal", "mlp"), default="hippocampal")
+    p.add_argument("--routing-mode", choices=("joint", "gate-first"), default="joint")
+    p.add_argument("--seq-len", type=int, default=32, help="byte window length")
+    p.add_argument("--d-model", type=int, default=32, help="cortex hidden dimension")
     p.add_argument("--tolerance", type=float, default=0.02, help="allowed validation BPB increase")
     p.add_argument("--resume", action="store_true", help="continue a trusted local checkpoint")
     p.set_defaults(func=cmd_text)

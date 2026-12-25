@@ -247,8 +247,10 @@ def evaluate_episodic(
         total_nats += float(F.cross_entropy(last, ans, reduction="sum").item())
         correct += int((last.argmax(dim=-1) == ans).sum().item())
         total += int(ans.numel())
-    if hasattr(model, "hippocampus") and model.hippocampus is not None and hasattr(model, "clear_episodic"):
+    if hasattr(model, "clear_episodic"):
         model.clear_episodic()
+    elif getattr(model, "hippocampus", None) is not None:
+        model.hippocampus.clear_episodic()
     return {
         "accuracy": correct / total,
         "loss": total_nats / total,

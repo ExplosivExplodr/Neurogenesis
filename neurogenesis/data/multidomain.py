@@ -114,25 +114,19 @@ def expected_multidomain_answers(x: torch.Tensor, n_keys: int) -> tuple[torch.Te
     marker = x[:, -2]
     query = x[:, -1]
     b = x.size(0)
-    expected = torch.full((b,), -1, dtype=torch.long, device=x.device)
     valid = (marker >= 2 * k) & (marker <= 2 * k + 2)
-    valid &= (keys >= 0) & (keys < k)
-    valid &= (values >= k) & (values < 2 * k)
+    valid &= ((keys >= 0) & (keys < k)).all(dim=1)
+    valid &= ((values >= k) & (values < 2 * k)).all(dim=1)
     # Query must be a key present in the example.
-    query_is_key = (query.unsqueeze(1) == keys).any(dim=1)
-    valid &= query_is_key
-    slots = (query.unsqueeze(1) == keys).float().argmax(dim=1)
+    matches = query.unsqueeze(1) == keys
+    valid &= matches.any(dim=1)
+    slots = matches.to(torch.int64).argmax(dim=1)
     domain = marker - 2 * k
-    for i in range(b):
-        if not bool(valid[i]):
-            continue
-        d = int(domain[i].item())
-        if d == 0:  # recall
-            expected[i] = values[i, int(slots[i].item())]
-        elif d == 1:  # first
-            expected[i] = values[i, 0]
-        else:  # repeat
-            expected[i] = query[i]
+    row_idx = torch.arange(b, device=x.device)
+    recall_ans = values[row_idx, slots]
+    first_ans = values[:, 0]
+    derived = torch.where(domain == 0, recall_ans, torch.where(domain == 1, first_ans, query))
+    expected = torch.where(valid, derived, torch.full_like(derived, -1))
     return expected, valid
 
 

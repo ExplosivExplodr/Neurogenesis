@@ -13,6 +13,7 @@ adding a newly created expert whose residual is zero leaves every existing
 expert's contribution and the model output bitwise unchanged. Every expert is
 an identity-preserving residual module built by `make_expert` from the Phase 4
 module factory (`adapter`, `memory_layer`, `transformer_layer`).
+New adapters also use their gate for a zero-initialized causal logit readout.
 
 Routing:
 - `HippocampalRouter` runs the Phase 2 `Hippocampus` (`fuse_taps` over the
@@ -37,18 +38,37 @@ from ..config import (
     ModelConfig,
 )
 from .hippocampus import Hippocampus
+from .idea_context_limit import CONTEXT_GAIN, CONTEXT_LIMIT, ContextLimitAdapter
+from .idea_monotone_read import MonotoneSelfAttention
+from .idea_prefix_logits import PrefixLogitAdapter
+from .idea_transition import TransitionRead
 from .memory import MemoryLayer
 from .structural import ExpandableBlock, ResidualAdapter, module_uses_rope
 from .transformer import TransformerLM
 
 
-def make_expert(kind: str, model_cfg: ModelConfig, moe_cfg: MoEConfig) -> nn.Module:
+def make_expert(
+    kind: str, model_cfg: ModelConfig, moe_cfg: MoEConfig, *,
+    successor_read: bool = True, source_read: bool = True, prefix_logits: bool = True,
+    monotone_read: bool = True, context_limit: float | None = CONTEXT_LIMIT,
+    context_gain: float = CONTEXT_GAIN,
+) -> nn.Module:
     """Create one identity-preserving residual expert."""
     if kind not in STRUCTURAL_MODULE_TYPES:
         raise ValueError(f"unknown expert kind {kind!r}; allowed: {STRUCTURAL_MODULE_TYPES}")
     if kind == "transformer_layer":
-        return ExpandableBlock(model_cfg)
+        return ExpandableBlock(
+            model_cfg, successor_read=successor_read, source_read=source_read,
+            monotone_read=monotone_read,
+        )
     if kind == "adapter":
+        if prefix_logits:
+            if context_limit is not None:
+                return ContextLimitAdapter(
+                    model_cfg.d_model, moe_cfg.adapter_hidden, model_cfg.vocab_size,
+                    context_limit=context_limit, context_gain=context_gain,
+                )
+            return PrefixLogitAdapter(model_cfg.d_model, moe_cfg.adapter_hidden, model_cfg.vocab_size)
         return ResidualAdapter(model_cfg.d_model, moe_cfg.adapter_hidden)
     mem_cfg = MemoryConfig(
         enabled=True,
@@ -89,20 +109,15 @@ class CausalContextMixer(nn.Module):
         t = x.size(1)
         xn = self.norm(x)
         q, k, v = self.q(xn), self.k(xn), self.v(xn)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_h**-0.5)
-        mask = torch.triu(
-            torch.ones(t, t, dtype=torch.bool, device=x.device), diagonal=1
-        )
-        scores = scores.masked_fill(mask, float("-inf"))
-        weights = torch.softmax(scores.float(), dim=-1).to(x.dtype)
-        positions = torch.arange(1, t + 1, device=x.device, dtype=x.dtype).unsqueeze(0).unsqueeze(-1)
+        attn_out = F.scaled_dot_product_attention(
+            q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True
+        ).squeeze(1)
+        positions = torch.arange(1, t + 1, device=x.device, dtype=x.dtype).view(1, t, 1)
         prefix_mean = x.cumsum(dim=1) / positions
-        prev = torch.zeros_like(x)
-        if t > 1:
-            prev[:, 1:] = x[:, :-1]
+        prev = F.pad(x[:, :-1], (0, 0, 1, 0)) if t > 1 else torch.zeros_like(x)
         return (
             x
-            + self.proj(torch.matmul(weights, v))
+            + self.proj(attn_out)
             + self.mean_proj(prefix_mean)
             + self.prev_proj(self.prev_norm(prev))
         )
@@ -146,15 +161,25 @@ class _BaseRouter(nn.Module):
     def replay_features(self, taps: dict[int, torch.Tensor]) -> torch.Tensor:
         raise ValueError("incremental gates require the hippocampal router")
 
+    def _project_and_replay(
+        self, h: torch.Tensor, taps: dict[int, torch.Tensor], *, need_query: bool, need_replay: bool
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        query = self.context_mixer(self._project(h, taps)) if need_query else None
+        prefix = self.replay_features(taps) if need_replay else None
+        return query, prefix
+
     def route(
         self, h: torch.Tensor, taps: dict[int, torch.Tensor], expert_order: list[str]
     ) -> torch.Tensor:
         if not expert_order:
             raise ValueError("cannot route with zero experts")
-        query = self.context_mixer(self._project(h, taps))
+        has_replay = bool(self.replay_heads)
+        need_query = (not has_replay) or any(eid not in self.replay_heads for eid in expert_order)
+        query, prefix = self._project_and_replay(
+            h, taps, need_query=need_query, need_replay=has_replay
+        )
         # Compute each expert's logit independently so that adding or removing an
         # expert cannot perturb another expert's gate through matmul reduction order.
-        prefix = self.replay_features(taps) if self.replay_heads else None
         logits = torch.stack(
             [
                 torch.einsum("btd,d->bt", prefix if eid in self.replay_heads else query,
@@ -165,7 +190,7 @@ class _BaseRouter(nn.Module):
             dim=-1,
         )
         self.last_logits = logits.detach()
-        self.last_query = query.detach()
+        self.last_query = (query if query is not None else prefix).detach()
         return logits
 
 
@@ -194,7 +219,7 @@ class HippocampalRouter(_BaseRouter):
         )
         self.last_relationship_weights: torch.Tensor | None = None
 
-    def _project(self, h: torch.Tensor, taps: dict[int, torch.Tensor]) -> torch.Tensor:
+    def _fuse(self, taps: dict[int, torch.Tensor]) -> torch.Tensor:
         selected: dict[int, torch.Tensor] = {}
         for depth in self.tap_depths:
             if depth not in taps:
@@ -202,15 +227,42 @@ class HippocampalRouter(_BaseRouter):
             selected[depth] = taps[depth]
         fused, relationship = self.hippocampus.fuse_taps(selected)
         self.last_relationship_weights = relationship.detach()
+        return fused
+
+    def _project_from_fused(self, fused: torch.Tensor) -> torch.Tensor:
         query = self.hippocampus.query_net(fused)
         read, _ = self.hippocampus.retrieve(query)
-        return read
+        # Preserve tap information and gradients even when retrieval collapses to one slot.
+        return fused + read
+
+    def _replay_from_fused(self, fused: torch.Tensor) -> torch.Tensor:
+        normed = F.layer_norm(fused, (self.d_h,))
+        cumulative = normed.cumsum(dim=1)
+        if self.tap_depths == [-1]:
+            return cumulative
+        positions = torch.arange(
+            1, cumulative.size(1) + 1, device=cumulative.device, dtype=cumulative.dtype
+        ).view(1, -1, 1)
+        return cumulative / positions
+
+    def _project(self, h: torch.Tensor, taps: dict[int, torch.Tensor]) -> torch.Tensor:
+        return self._project_from_fused(self._fuse(taps))
+
+    def _project_and_replay(
+        self, h: torch.Tensor, taps: dict[int, torch.Tensor], *, need_query: bool, need_replay: bool
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        # Fuse taps once and share across both query and replay paths.
+        fused = self._fuse(taps)
+        query = self.context_mixer(self._project_from_fused(fused)) if need_query else None
+        prefix = self._replay_from_fused(fused) if need_replay else None
+        return query, prefix
 
     def replay_features(self, taps: dict[int, torch.Tensor]) -> torch.Tensor:
         # A causal linear readout of the frozen hippocampal tap representation.
         # No task IDs, token offsets or future tokens enter this computation.
-        fused, _ = self.hippocampus.fuse_taps(taps)
-        return F.layer_norm(fused, (self.d_h,)).cumsum(dim=1)
+        selected = {depth: taps[depth] for depth in self.tap_depths}
+        fused, _ = self.hippocampus.fuse_taps(selected)
+        return self._replay_from_fused(fused)
 
     def relationship_summary(self) -> dict | None:
         w = self.last_relationship_weights
@@ -282,7 +334,12 @@ class MoELayer(nn.Module):
             if candidate not in self.experts:
                 return candidate
 
-    def add_expert(self, kind: str, expert_id: str | None = None, *, replay_head=False) -> str:
+    def add_expert(
+        self, kind: str, expert_id: str | None = None, *,
+        replay_head: bool = False, successor_read: bool = True, source_read: bool = True,
+        prefix_logits: bool = True, monotone_read: bool = True,
+        context_limit: float | None = CONTEXT_LIMIT, context_gain: float = CONTEXT_GAIN,
+    ) -> str:
         if replay_head and not isinstance(self.router, HippocampalRouter):
             raise ValueError("incremental gates require the hippocampal router")
         if kind not in STRUCTURAL_MODULE_TYPES:
@@ -296,7 +353,11 @@ class MoELayer(nn.Module):
             if not (eid.startswith("e") and eid[1:].isdigit()):
                 raise ValueError(f"expert id must look like 'e<number>', got {eid!r}")
             self._next_index = max(self._next_index, int(eid[1:]) + 1)
-        module = make_expert(kind, self.model_config, self.moe_config)
+        module = make_expert(
+            kind, self.model_config, self.moe_config,
+            successor_read=successor_read, source_read=source_read, prefix_logits=prefix_logits,
+            monotone_read=monotone_read, context_limit=context_limit, context_gain=context_gain,
+        )
         module.to(self.router.context_mixer.q.weight)
         module.train(self.training)
         self.experts[eid] = module
@@ -330,6 +391,8 @@ class MoELayer(nn.Module):
         sin: torch.Tensor,
         taps: dict[int, torch.Tensor],
         force_expert: str | None = None,
+        force_gate_mask: torch.Tensor | None = None,
+        logit_deltas: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         order = list(self._order)
         if not order:
@@ -339,18 +402,34 @@ class MoELayer(nn.Module):
             if force_expert not in self.experts:
                 raise KeyError(f"cannot force unknown expert {force_expert!r}")
             gates = torch.zeros_like(logits)
-            gates[..., order.index(force_expert)] = 1.0
+            if force_gate_mask is not None:
+                if tuple(force_gate_mask.shape) != tuple(logits.shape[:2]):
+                    raise ValueError(
+                        f"expected force_gate_mask shape {tuple(logits.shape[:2])}, "
+                        f"got {tuple(force_gate_mask.shape)}"
+                    )
+                gates[..., order.index(force_expert)] = force_gate_mask.to(
+                    device=gates.device, dtype=gates.dtype
+                )
+            else:
+                gates[..., order.index(force_expert)] = 1.0
         else:
             gates = torch.sigmoid(logits)
         out = h
         for index, eid in enumerate(order):
+            if force_expert is not None and eid != force_expert:
+                continue
             expert = self.experts[eid]
             if module_uses_rope(expert):
                 transformed = expert(h, cos, sin)
             else:
                 transformed = expert(h)
             delta = transformed - h
-            out = out + gates[..., index].unsqueeze(-1) * delta
+            gate = gates[..., index].unsqueeze(-1)
+            out = out + gate * delta
+            if logit_deltas is not None and isinstance(expert, PrefixLogitAdapter):
+                logit_delta = expert.logit_delta(h)
+                logit_deltas.append(gate.to(logit_delta.dtype) * logit_delta)
         self.last_gates = gates.detach()
         if self.router.replay_heads:
             # Replay heads learn binary membership, never a uniform traffic quota.
@@ -376,6 +455,69 @@ class MoELayer(nn.Module):
         return out, gates, aux
 
 
+def serialize_moe_expert(layer: MoELayer, eid: str) -> dict:
+    """Serialize one MoE expert's structural metadata for checkpoint round-trip."""
+    spec: dict = {"id": eid, "kind": layer.expert_kinds[eid]}
+    if eid in layer.router.replay_heads:
+        spec["replay_head"] = True
+    expert = layer.experts[eid]
+    if isinstance(expert, PrefixLogitAdapter):
+        spec["prefix_logits"] = True
+        if isinstance(expert, ContextLimitAdapter):
+            spec["context_limit"] = expert.context_limit
+            spec["context_gain"] = expert.context_gain
+    if isinstance(expert, ExpandableBlock):
+        if isinstance(expert.attn, MonotoneSelfAttention):
+            spec["monotone_read"] = True
+        if expert.successor is not None:
+            spec["successor_read"] = True
+            if isinstance(expert.successor, TransitionRead):
+                spec["source_read"] = True
+    return spec
+
+
+def restore_moe_expert(layer: MoELayer, item: dict) -> str:
+    """Validate and restore one MoE expert from its serialized architecture entry."""
+    if not isinstance(item, dict) or "id" not in item or "kind" not in item:
+        raise ValueError("each expert entry needs 'id' and 'kind'")
+    eid = str(item["id"])
+    kind = str(item["kind"])
+    # Rebuild plain and successor-only experts without adding new gains.
+    successor_read = item.get("successor_read", False)
+    if not isinstance(successor_read, bool) or (
+        successor_read and kind != "transformer_layer"
+    ):
+        raise ValueError("invalid successor_read for expert")
+    source_read = item.get("source_read", False)
+    if not isinstance(source_read, bool) or (source_read and not successor_read):
+        raise ValueError("invalid source_read for expert")
+    prefix_logits = item.get("prefix_logits", False)
+    if not isinstance(prefix_logits, bool) or (prefix_logits and kind != "adapter"):
+        raise ValueError("invalid prefix_logits for expert")
+    context_limit = item.get("context_limit", None)
+    if context_limit is not None and not prefix_logits:
+        raise ValueError("invalid context_limit for expert")
+    context_gain = item.get("context_gain", 1.0)
+    if "context_gain" in item and context_limit is None:
+        raise ValueError("invalid context_gain for expert")
+    monotone_read = item.get("monotone_read", False)
+    if not isinstance(monotone_read, bool) or (
+        monotone_read and kind != "transformer_layer"
+    ):
+        raise ValueError("invalid monotone_read for expert")
+    return layer.add_expert(
+        kind,
+        expert_id=eid,
+        replay_head=item.get("replay_head", False),
+        successor_read=successor_read,
+        source_read=source_read,
+        prefix_logits=prefix_logits,
+        monotone_read=monotone_read,
+        context_limit=context_limit,
+        context_gain=context_gain,
+    )
+
+
 class MoELM(nn.Module):
     """Expandable MoE language model: TransformerLM cortex + gated expert layers."""
 
@@ -395,6 +537,7 @@ class MoELM(nn.Module):
                 lid, depth, model_cfg, moe_cfg, create_initial=create_initial
             )
         self._routing_override: dict[str, str] | None = None
+        self._forced_gate_mask: torch.Tensor | None = None
         self.last_aux_loss = torch.zeros(())
         self.last_routing: dict[str, dict] = {}
 
@@ -404,11 +547,7 @@ class MoELM(nn.Module):
             "layers": {
                 lid: {
                     "depth": int(layer.depth),
-                    "experts": [
-                        {"id": eid, "kind": layer.expert_kinds[eid],
-                         **({"replay_head": True} if eid in layer.router.replay_heads else {})}
-                        for eid in layer.expert_order
-                    ],
+                    "experts": [serialize_moe_expert(layer, eid) for eid in layer.expert_order],
                 }
                 for lid, layer in self.moe.items()
             }
@@ -447,8 +586,7 @@ class MoELM(nn.Module):
                 if eid in seen_expert_ids:
                     raise ValueError(f"duplicate expert id {eid!r} in architecture")
                 seen_expert_ids.add(eid)
-                model.moe[lid].add_expert(str(item["kind"]), expert_id=eid,
-                                          replay_head=item.get("replay_head", False))
+                restore_moe_expert(model.moe[lid], item)
         return model
 
     # -- expert edits -------------------------------------------------------
@@ -518,8 +656,14 @@ class MoELM(nn.Module):
             validated[str(lid)] = str(eid)
         self._routing_override = validated
 
+    def set_forced_gate_mask(self, mask: torch.Tensor | None) -> None:
+        if mask is not None and mask.dim() != 2:
+            raise ValueError("forced gate mask must have shape (B, T)")
+        self._forced_gate_mask = mask
+
     def clear_routing_override(self) -> None:
         self._routing_override = None
+        self._forced_gate_mask = None
 
     # -- cortex protection ---------------------------------------------------
     def cortex_parameters(self):
@@ -558,6 +702,7 @@ class MoELM(nn.Module):
         x = cortex.tok_emb(idx)
         taps: dict[int, torch.Tensor] = {-1: x}
         aux_total: torch.Tensor | None = None
+        logit_deltas: list[torch.Tensor] = []
         self.last_routing = {}
         override_map = force_experts if force_experts is not None else self._routing_override
         if override_map is not None:
@@ -569,7 +714,11 @@ class MoELM(nn.Module):
         if "d-1" in self.moe:
             layer = self.moe["d-1"]
             forced = override_map.get("d-1") if override_map else None
-            x, _, aux = layer(x, cortex.rope_cos, cortex.rope_sin, taps, force_expert=forced)
+            x, _, aux = layer(
+                x, cortex.rope_cos, cortex.rope_sin, taps, force_expert=forced,
+                force_gate_mask=self._forced_gate_mask if forced is not None else None,
+                logit_deltas=logit_deltas,
+            )
             taps[-1] = x
             aux_total = aux
             self.last_routing["d-1"] = {
@@ -583,7 +732,11 @@ class MoELM(nn.Module):
             if lid in self.moe:
                 layer = self.moe[lid]
                 forced = override_map.get(lid) if override_map else None
-                x, _, aux = layer(x, cortex.rope_cos, cortex.rope_sin, taps, force_expert=forced)
+                x, _, aux = layer(
+                    x, cortex.rope_cos, cortex.rope_sin, taps, force_expert=forced,
+                    force_gate_mask=self._forced_gate_mask if forced is not None else None,
+                    logit_deltas=logit_deltas,
+                )
                 taps[depth] = x
                 aux_total = aux if aux_total is None else aux_total + aux
                 self.last_routing[lid] = {
@@ -597,6 +750,8 @@ class MoELM(nn.Module):
         )
         x = cortex.norm(x)
         logits = cortex.lm_head(x)
+        for delta in logit_deltas:
+            logits = logits + delta.to(logits.dtype)
         if targets is None:
             return logits
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
